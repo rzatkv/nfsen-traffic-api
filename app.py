@@ -205,36 +205,35 @@ def nfcapd_stamp(dt):
     return dt.strftime("%Y%m%d%H%M")
 
 
-def available_nfcapd_range(start, end):
-    """Clamp [start, end] to nfcapd files that actually exist on disk.
+def available_nfcapd_files(start, end):
+    """Existing nfcapd files inside [start, end], sorted by bucket time.
 
-    nfdump -R fails hard when the first file of the range is missing,
-    so pick the first/last existing bucket inside the requested range.
-    Returns (first_stamp, last_stamp) or None when there is no data.
+    nfsen-ng may store buckets flat in NFLOW_DIR or in YYYY/MM/DD
+    subdirectories, and nfdump -R fails hard when the first file of a
+    range is missing, so collect the real paths and pass them with -r.
     """
     lo = nfcapd_stamp(start - timedelta(minutes=5))
     hi = nfcapd_stamp(end)
-    stamps = []
+    found = []
     for root, _dirs, files in os.walk(NFLOW_DIR):
         for name in files:
             m = re.fullmatch(r"nfcapd\.(\d{12})", name)
             if m and lo <= m.group(1) <= hi:
-                stamps.append(m.group(1))
-    if not stamps:
-        return None
-    stamps.sort()
-    return stamps[0], stamps[-1]
+                found.append((m.group(1), os.path.join(root, name)))
+    found.sort()
+    return [path for _stamp, path in found]
 
 
 def run_nfdump(ifindex, start, end):
-    """Run nfdump over the nfcapd file range and return CSV text."""
-    available = available_nfcapd_range(start, end)
-    if available is None:
+    """Run nfdump over the existing nfcapd files and return CSV text."""
+    files = available_nfcapd_files(start, end)
+    if not files:
         return ""  # no flow files in range: zero traffic
-    range_arg = "%s/nfcapd.%s:nfcapd.%s" % (
-        NFLOW_DIR, available[0], available[1])
     flow_filter = "in if %d or out if %d" % (ifindex, ifindex)
-    cmd = [NFDUMP_BIN, "-R", range_arg, "-o", "csv", flow_filter]
+    cmd = [NFDUMP_BIN]
+    for path in files:
+        cmd += ["-r", path]
+    cmd += ["-o", "csv", flow_filter]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError("nfdump failed: %s" % (proc.stderr.strip()[:500],))
