@@ -43,6 +43,7 @@ import re
 import sqlite3
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import sys
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -246,7 +247,7 @@ def _cache_conn():
     conn = sqlite3.connect(CACHE_DB, timeout=60)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS bucket_totals ("
+        "CREATE TABLE IF NOT EXISTS bucket_totals_v2 ("
         " bucket TEXT NOT NULL, size INTEGER NOT NULL,"
         " mtime INTEGER NOT NULL, ifindex INTEGER NOT NULL,"
         " upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL,"
@@ -318,8 +319,7 @@ def _parse_multi(csv_text, ifindexes, start=None, end=None):
             if ifindex in totals:
                 totals[ifindex][slot] += nbytes * fraction
                 totals[ifindex][slot + 2] += npackets * fraction
-                if slot == 0 or in_if not in totals:
-                    totals[ifindex][4] += nflows * fraction
+                totals[ifindex][4] += nflows * fraction
     return totals
 
 
@@ -353,6 +353,8 @@ def traffic_batch(interfaces, start, end):
         with _cache_lock:
             conn = _cache_conn()
             try:
+                jobs = []   # (path, stat, missing ifindexes)
+                edges = []
                 for path in files:
                     stamp = os.path.basename(path).split(".", 1)[1]
                     bucket_start = datetime.strptime(stamp, "%Y%m%d%H%M")
@@ -360,41 +362,50 @@ def traffic_batch(interfaces, start, end):
                     full = (bucket_start >= start
                             and bucket_end <= end + timedelta(seconds=1))
                     stat = os.stat(path)
-                    if full:
-                        rows = conn.execute(
-                            "SELECT ifindex, upload_bytes, download_bytes,"
-                            " upload_packets, download_packets, flows"
-                            " FROM bucket_totals WHERE bucket=? AND size=?"
-                            " AND mtime=?",
-                            (path, stat.st_size, int(stat.st_mtime))
-                        ).fetchall()
-                        cached = {r[0]: r[1:] for r in rows}
-                        missing = ifindexes - set(cached)
-                        if missing:
-                            fresh = _parse_multi(
-                                _run_bucket(path, missing), missing)
+                    if not full:
+                        edges.append(path)
+                        continue
+                    rows = conn.execute(
+                        "SELECT ifindex, upload_bytes, download_bytes,"
+                        " upload_packets, download_packets, flows"
+                        " FROM bucket_totals_v2 WHERE bucket=? AND size=?"
+                        " AND mtime=?",
+                        (path, stat.st_size, int(stat.st_mtime))).fetchall()
+                    cached = {r[0]: r[1:] for r in rows}
+                    for ifindex in ifindexes & set(cached):
+                        for slot in range(5):
+                            totals[ifindex][slot] += cached[ifindex][slot]
+                    missing = ifindexes - set(cached)
+                    if missing:
+                        jobs.append((path, stat, missing))
+                if jobs:
+                    workers = max(1, int(os.environ.get(
+                        "CACHE_WORKERS", "4")))
+                    def compute(job):
+                        path, stat, missing = job
+                        return job, _parse_multi(
+                            _run_bucket(path, missing), missing)
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for (path, stat, _missing), fresh in pool.map(
+                                compute, jobs):
                             for ifindex, vals in fresh.items():
-                                cached[ifindex] = tuple(
-                                    int(round(v)) for v in vals)
+                                stored = tuple(int(round(v)) for v in vals)
                                 conn.execute(
-                                    "INSERT OR REPLACE INTO bucket_totals"
+                                    "INSERT OR REPLACE INTO bucket_totals_v2"
                                     " VALUES (?,?,?,?,?,?,?,?,?)",
                                     (path, stat.st_size,
-                                     int(stat.st_mtime), ifindex,
-                                     *cached[ifindex]))
-                            conn.commit()
-                        for ifindex in ifindexes:
-                            vals = cached[ifindex]
-                            for slot in range(5):
-                                totals[ifindex][slot] += vals[slot]
-                    else:
-                        # Edge bucket: prorate flows, do not cache.
-                        part = _parse_multi(
-                            _run_bucket(path, ifindexes, aggregated=False),
-                            ifindexes, start, end)
-                        for ifindex in ifindexes:
-                            for slot in range(5):
-                                totals[ifindex][slot] += part[ifindex][slot]
+                                     int(stat.st_mtime), ifindex, *stored))
+                                for slot in range(5):
+                                    totals[ifindex][slot] += stored[slot]
+                    conn.commit()
+                for path in edges:
+                    # Edge bucket: prorate flows, do not cache.
+                    part = _parse_multi(
+                        _run_bucket(path, ifindexes, aggregated=False),
+                        ifindexes, start, end)
+                    for ifindex in ifindexes:
+                        for slot in range(5):
+                            totals[ifindex][slot] += part[ifindex][slot]
             finally:
                 conn.close()
     results = []
