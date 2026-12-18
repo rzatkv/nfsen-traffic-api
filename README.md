@@ -1,0 +1,71 @@
+# NfSen Traffic API
+
+API سبک و توکن‌دار برای گرفتن ترافیک مصرفی یک اینترفیس روتر در یک بازه‌ی زمانی،
+مستقیم از فایل‌های خام `nfcapd` که کالکتور nfsen-ng روی دیسک ذخیره می‌کند.
+
+- فقط پایتون استاندارد؛ هیچ پکیج اضافه‌ای لازم نیست.
+- اسم اینترفیس به ifIndex از همان منبعی ترجمه می‌شود که nfsen-ng استفاده می‌کند:
+  فایل `/etc/nfsen-ng-interfaces.env` (تولیدشده از جدول `netflow_meta.interfaces` در MySQL).
+- جهت ترافیک از دید مشتری:
+  - **upload**: فلوهایی که اینترفیس ورودی‌شان (`in`) همین اینترفیس است.
+  - **download**: فلوهایی که اینترفیس خروجی‌شان (`out`) همین اینترفیس است.
+- تاریخ هم میلادی (`2026-12-01`) و هم شمسی (`1405/09/27`) قبول می‌شود.
+
+## نصب روی سرور NfSen
+
+```bash
+git clone <repo-url>
+cd nfsen-traffic-api
+sudo bash install.sh
+```
+
+اسکریپت نصب توکن API را تولید و چاپ می‌کند و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند.
+سرویس به‌صورت پیش‌فرض فقط روی `127.0.0.1:8088` گوش می‌دهد؛ برای دسترسی از بیرون،
+پشت Nginx با HTTPS پروکسی‌اش کنید یا `API_BIND` را در فایل env عوض کنید.
+
+## استفاده
+
+```bash
+curl -H "Authorization: Bearer <TOKEN>" \
+  "http://127.0.0.1:8088/api/v1/traffic?interface=Port-channel2.1351&from=1405/09/01&to=1405/09/27"
+```
+
+پاسخ:
+
+```json
+{
+  "router": "Cisco7606",
+  "interface": "Port-channel2.1351",
+  "label": "Port-channel2.1351 (Uplink-Main)",
+  "ifindex": 60,
+  "from": "2026-11-22 00:00:00",
+  "to": "2026-12-18 23:59:59",
+  "upload_bytes": 123456789,
+  "download_bytes": 987654321,
+  "total_bytes": 1111111110,
+  "upload_packets": 100000,
+  "download_packets": 200000,
+  "flows": 54321
+}
+```
+
+همین درخواست با POST و بدنه‌ی JSON هم کار می‌کند.
+لیست اینترفیس‌ها: `GET /api/v1/interfaces` با همان توکن.
+بررسی سلامت بدون توکن: `GET /health`.
+
+## تنظیمات (متغیرهای محیطی)
+
+| متغیر | پیش‌فرض |
+|---|---|
+| `API_TOKEN` | الزامی |
+| `API_BIND` | `127.0.0.1` |
+| `API_PORT` | `8088` |
+| `NFLOW_DIR` | `/data/nfsen-ng/live/Cisco7606` |
+| `INTERFACES_ENV` | `/etc/nfsen-ng-interfaces.env` |
+| `NFDUMP_BIN` | `nfdump` |
+| `ROUTER_NAME` | `Cisco7606` |
+
+## نکته
+
+فایل‌های nfcapd پنج‌دقیقه‌ای‌اند؛ فلویی که نیمه‌اش بیرون بازه باشد به نسبت مدت
+هم‌پوشانی حساب می‌شود، پس لبه‌های بازه دقت زیر پنج دقیقه دارند.
