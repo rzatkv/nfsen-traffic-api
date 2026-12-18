@@ -78,7 +78,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now nfsen-traffic-api
+systemctl enable nfsen-traffic-api
+systemctl restart nfsen-traffic-api
 sleep 1
 systemctl --no-pager --full status nfsen-traffic-api | head -12
 curl -s http://127.0.0.1:8088/health && echo
