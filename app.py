@@ -6,9 +6,10 @@ Token-authenticated HTTP API that returns upload / download / total
 traffic of one router interface for a date range, computed from the
 raw nfcapd files that nfsen-ng's collector stores on disk.
 
-Interface name -> ifIndex resolution uses the same source nfsen-ng
-uses: /etc/nfsen-ng-interfaces.env (NFSEN_INTERFACES=...), which is
-generated from the MySQL table netflow_meta.interfaces.
+Interface name -> ifIndex resolution reads the MySQL table
+netflow_meta.interfaces directly (the same table the generator script
+uses for nfsen-ng). If MySQL is unreachable it falls back to
+/etc/nfsen-ng-interfaces.env so the API keeps answering.
 
 Direction semantics (from the customer's point of view):
   upload   = flows whose *input* interface is the requested interface
@@ -26,6 +27,11 @@ Configuration (environment variables):
   INTERFACES_ENV   default /etc/nfsen-ng-interfaces.env
   NFDUMP_BIN       default nfdump
   ROUTER_NAME      default Cisco7606
+  MYSQL_BIN        default mysql
+  MYSQL_HOST       default localhost
+  MYSQL_USER       default nfsen_api
+  MYSQL_PASSWORD   password of MYSQL_USER (read-only SELECT is enough)
+  MYSQL_DB         default netflow_meta
 """
 
 import csv
@@ -47,6 +53,11 @@ NFLOW_DIR = os.environ.get("NFLOW_DIR", "/data/nfsen-ng/live/Cisco7606")
 INTERFACES_ENV = os.environ.get("INTERFACES_ENV", "/etc/nfsen-ng-interfaces.env")
 NFDUMP_BIN = os.environ.get("NFDUMP_BIN", "nfdump")
 ROUTER_NAME = os.environ.get("ROUTER_NAME", "Cisco7606")
+MYSQL_BIN = os.environ.get("MYSQL_BIN", "mysql")
+MYSQL_HOST = os.environ.get("MYSQL_HOST", "localhost")
+MYSQL_USER = os.environ.get("MYSQL_USER", "nfsen_api")
+MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
+MYSQL_DB = os.environ.get("MYSQL_DB", "netflow_meta")
 
 
 # ---------------------------------------------------------------- dates
@@ -104,6 +115,47 @@ def parse_datetime(value, end_of_day=False):
 
 # ------------------------------------------------------------ interfaces
 
+def load_interfaces_mysql():
+    """Read interfaces from MySQL netflow_meta.interfaces.
+
+    Returns {ifname: (router, ifindex, label)} or None on any failure.
+    Uses the mysql CLI so no Python MySQL driver is needed; the
+    password travels via MYSQL_PWD, never on the command line.
+    """
+    query = ("SELECT router_name, ifindex, ifname, "
+             "IFNULL(description, '') FROM interfaces ORDER BY ifindex")
+    env = dict(os.environ)
+    if MYSQL_PASSWORD:
+        env["MYSQL_PWD"] = MYSQL_PASSWORD
+    cmd = [MYSQL_BIN, "-h", MYSQL_HOST, "-u", MYSQL_USER,
+           "-D", MYSQL_DB, "-N", "-B", "-e", query]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=15, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        sys.stderr.write("mysql lookup failed: %s\n"
+                         % proc.stderr.strip()[:300])
+        return None
+    result = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        router, ifindex, ifname, description = parts
+        try:
+            ifindex = int(ifindex)
+        except ValueError:
+            continue
+        label = ifname
+        if description:
+            label = "%s (%s)" % (ifname, description.replace(":", "-"))
+        result[ifname] = (router, ifindex, label)
+        result.setdefault(str(ifindex), (router, ifindex, label))
+    return result or None
+
+
 def load_interfaces(path=INTERFACES_ENV):
     """Parse NFSEN_INTERFACES into {ifname: (router, ifindex, label)}."""
     result = {}
@@ -130,8 +182,13 @@ def load_interfaces(path=INTERFACES_ENV):
     return result
 
 
+def all_interfaces():
+    """MySQL first (source of truth), env file as fallback."""
+    return load_interfaces_mysql() or load_interfaces()
+
+
 def resolve_interface(name):
-    interfaces = load_interfaces()
+    interfaces = all_interfaces()
     if name in interfaces:
         router, ifindex, label = interfaces[name]
         return router, ifindex, label
@@ -307,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(401, {"error": "unauthorized"})
             items = []
             seen = set()
-            for ifname, (router, ifindex, label) in load_interfaces().items():
+            for ifname, (router, ifindex, label) in all_interfaces().items():
                 if ifindex in seen:
                     continue
                 seen.add(ifindex)

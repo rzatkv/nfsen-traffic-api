@@ -14,8 +14,11 @@ command -v nfdump  >/dev/null || { echo "nfdump not found (apt install nfdump)";
 mkdir -p "$APP_DIR"
 install -m 755 "$SRC_DIR/app.py" "$APP_DIR/app.py"
 
+gen_secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
 if [ ! -f "$ENV_FILE" ]; then
-  TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  TOKEN="$(gen_secret)"
+  DB_PASS="$(gen_secret)"
   cat > "$ENV_FILE" <<EOF
 API_TOKEN=$TOKEN
 API_BIND=127.0.0.1
@@ -23,12 +26,34 @@ API_PORT=8088
 NFLOW_DIR=/data/nfsen-ng/live/Cisco7606
 INTERFACES_ENV=/etc/nfsen-ng-interfaces.env
 ROUTER_NAME=Cisco7606
+MYSQL_HOST=localhost
+MYSQL_USER=nfsen_api
+MYSQL_PASSWORD=$DB_PASS
+MYSQL_DB=netflow_meta
 EOF
   chmod 600 "$ENV_FILE"
   echo "Generated API token (also saved in $ENV_FILE):"
   echo "$TOKEN"
 else
   echo "Keeping existing $ENV_FILE"
+  DB_PASS="$(grep -E '^MYSQL_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
+fi
+
+# Read-only MySQL user for interface lookups. Tries root via the local
+# socket first (Ubuntu default auth_socket when run with sudo); if that
+# fails, prints the SQL to run manually with the MySQL root password.
+if [ -n "${DB_PASS:-}" ] && command -v mysql >/dev/null; then
+  SQL="CREATE USER IF NOT EXISTS 'nfsen_api'@'localhost' IDENTIFIED BY '$DB_PASS';
+ALTER USER 'nfsen_api'@'localhost' IDENTIFIED BY '$DB_PASS';
+GRANT SELECT ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
+FLUSH PRIVILEGES;"
+  if mysql -u root -e "$SQL" 2>/dev/null; then
+    echo "MySQL user nfsen_api ready (SELECT on netflow_meta.interfaces)."
+  else
+    echo "Could not create the MySQL user automatically."
+    echo "Run this once with your MySQL root password:"
+    echo "  mysql -u root -p -e \"$SQL\""
+  fi
 fi
 
 cat > "$SERVICE" <<'EOF'

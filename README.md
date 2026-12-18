@@ -4,8 +4,9 @@ API سبک و توکن‌دار برای گرفتن ترافیک مصرفی یک
 مستقیم از فایل‌های خام `nfcapd` که کالکتور nfsen-ng روی دیسک ذخیره می‌کند.
 
 - فقط پایتون استاندارد؛ هیچ پکیج اضافه‌ای لازم نیست.
-- اسم اینترفیس به ifIndex از همان منبعی ترجمه می‌شود که nfsen-ng استفاده می‌کند:
-  فایل `/etc/nfsen-ng-interfaces.env` (تولیدشده از جدول `netflow_meta.interfaces` در MySQL).
+- اسم اینترفیس مستقیم از جدول `netflow_meta.interfaces` در MySQL خوانده و به ifIndex
+  ترجمه می‌شود؛ بعد با همان ifIndex ترافیک از فایل‌های nfcapd گرفته می‌شود.
+  اگر MySQL در دسترس نباشد، فایل `/etc/nfsen-ng-interfaces.env` به‌عنوان جایگزین خوانده می‌شود.
 - جهت ترافیک از دید مشتری:
   - **upload**: فلوهایی که اینترفیس ورودی‌شان (`in`) همین اینترفیس است.
   - **download**: فلوهایی که اینترفیس خروجی‌شان (`out`) همین اینترفیس است.
@@ -20,6 +21,25 @@ sudo bash install.sh
 ```
 
 اسکریپت نصب توکن API را تولید و چاپ می‌کند و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند.
+همچنین کاربر فقط‌خواندنی `nfsen_api` را در MySQL می‌سازد (فقط `SELECT` روی جدول
+`netflow_meta.interfaces`)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
+یک بار با پسورد روت MySQL اجرا کنید.
+
+## توکن تست
+
+توکن همان مقداری است که اسکریپت نصب چاپ می‌کند. هر وقت خواستید ببینیدش:
+
+```bash
+sudo grep API_TOKEN /etc/nfsen-traffic-api.env
+```
+
+برای ساختن توکن تازه‌ی دلخواه:
+
+```bash
+openssl rand -hex 32
+# مقدار خروجی را جلوی API_TOKEN در /etc/nfsen-traffic-api.env بگذارید، بعد:
+sudo systemctl restart nfsen-traffic-api
+```
 سرویس به‌صورت پیش‌فرض فقط روی `127.0.0.1:8088` گوش می‌دهد؛ برای دسترسی از بیرون،
 پشت Nginx با HTTPS پروکسی‌اش کنید یا `API_BIND` را در فایل env عوض کنید.
 
@@ -64,6 +84,10 @@ curl -H "Authorization: Bearer <TOKEN>" \
 | `INTERFACES_ENV` | `/etc/nfsen-ng-interfaces.env` |
 | `NFDUMP_BIN` | `nfdump` |
 | `ROUTER_NAME` | `Cisco7606` |
+| `MYSQL_HOST` | `localhost` |
+| `MYSQL_USER` | `nfsen_api` |
+| `MYSQL_PASSWORD` | پسورد کاربر فقط‌خواندنی MySQL |
+| `MYSQL_DB` | `netflow_meta` |
 
 ## نکته
 
