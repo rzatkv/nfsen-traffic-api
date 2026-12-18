@@ -225,19 +225,32 @@ def available_nfcapd_files(start, end):
 
 
 def run_nfdump(ifindex, start, end):
-    """Run nfdump over the existing nfcapd files and return CSV text."""
+    """Run nfdump over the existing nfcapd files and return CSV text.
+
+    One invocation per directory with -R first:last: repeated -r flags
+    do NOT accumulate in nfdump (only one file gets read), and buckets
+    live in YYYY/MM/DD subdirectories, so group by directory.
+    """
     files = available_nfcapd_files(start, end)
     if not files:
         return ""  # no flow files in range: zero traffic
-    flow_filter = "in if %d or out if %d" % (ifindex, ifindex)
-    cmd = [NFDUMP_BIN]
+    by_dir = {}
     for path in files:
-        cmd += ["-r", path]
-    cmd += ["-o", "csv", flow_filter]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
-        raise RuntimeError("nfdump failed: %s" % (proc.stderr.strip()[:500],))
-    return proc.stdout
+        by_dir.setdefault(os.path.dirname(path), []).append(
+            os.path.basename(path))
+    flow_filter = "in if %d or out if %d" % (ifindex, ifindex)
+    outputs = []
+    for directory in sorted(by_dir):
+        names = sorted(by_dir[directory])
+        range_arg = os.path.join(directory, names[0]) + ":" + names[-1]
+        cmd = [NFDUMP_BIN, "-R", range_arg, "-o", "csv", flow_filter]
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "nfdump failed: %s" % (proc.stderr.strip()[:500],))
+        outputs.append(proc.stdout)
+    return "\n".join(outputs)
 
 
 def parse_nfdump_csv(csv_text, ifindex, start, end):
