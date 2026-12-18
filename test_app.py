@@ -64,11 +64,56 @@ class NfdumpParsing(unittest.TestCase):
     def test_totals(self):
         start = datetime(2026, 12, 1, 0, 0, 0)
         end = datetime(2026, 12, 1, 23, 59, 59)
-        up, down, up_pkt, down_pkt, flows = app.parse_nfdump_csv(
-            self.CSV, 60, start, end)
+        up, down, up_pkt, down_pkt, flows = app._parse_multi(
+            self.CSV, {60}, start, end)[60]
         self.assertAlmostEqual(up, 1200, delta=5)
         self.assertEqual(down, 2000)
-        self.assertEqual(flows, 3)
+        self.assertAlmostEqual(flows, 2.5, delta=0.1)
+
+
+
+
+class TestBatchCache(unittest.TestCase):
+    def test_batch_uses_cache(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            flow_dir = os.path.join(tmp, "2026", "12", "18")
+            os.makedirs(flow_dir)
+            for stamp in ("202612180000", "202612180005"):
+                open(os.path.join(flow_dir, "nfcapd." + stamp), "w").close()
+            calls = os.path.join(tmp, "calls")
+            fake = os.path.join(tmp, "fake-nfdump")
+            with open(fake, "w") as fh:
+                fh.write("#!/bin/bash\n"
+                         "echo x >> %s\n" % calls +
+                         "printf 'ts,te,td,pr,ipkt,ibyt,in,out,fl\n"
+                         "2026-12-18 00:00:00.000,2026-12-18 00:05:00.000,"
+                         "300,6,10,1000,60,84,2\n"
+                         "2026-12-18 00:00:00.000,2026-12-18 00:05:00.000,"
+                         "300,6,20,2000,84,60,3\n'\n")
+            os.chmod(fake, 0o755)
+            old = (app.NFLOW_DIR, app.NFDUMP_BIN, app.CACHE_DB,
+                   app.load_interfaces_mysql)
+            app.NFLOW_DIR, app.NFDUMP_BIN = tmp, fake
+            app.CACHE_DB = os.path.join(tmp, "cache.sqlite")
+            app.load_interfaces_mysql = lambda: {
+                "Port-channel2.1351": ("Cisco7606", 60, "Port-channel2.1351"),
+                "Port-channel2.2026": ("Cisco7606", 84, "Port-channel2.2026")}
+            try:
+                start, end = datetime(2026, 12, 18), datetime(2026, 12, 18, 23, 59, 59)
+                first = app.traffic_batch(
+                    ["Port-channel2.1351", "Port-channel2.2026"], start, end)
+                second = app.traffic_batch(
+                    ["Port-channel2.1351", "Port-channel2.2026"], start, end)
+            finally:
+                (app.NFLOW_DIR, app.NFDUMP_BIN, app.CACHE_DB,
+                 app.load_interfaces_mysql) = old
+            self.assertEqual(first, second)
+            self.assertEqual(first[0]["upload_bytes"], 2000)
+            self.assertEqual(first[0]["download_bytes"], 4000)
+            self.assertEqual(first[1]["upload_bytes"], 4000)
+            # 2 buckets read once; second request fully cached
+            self.assertEqual(len(open(calls).read().splitlines()), 2)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,9 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
+import threading
 import sys
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,6 +60,8 @@ MYSQL_HOST = os.environ.get("MYSQL_HOST", "localhost")
 MYSQL_USER = os.environ.get("MYSQL_USER", "nfsen_api")
 MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
 MYSQL_DB = os.environ.get("MYSQL_DB", "netflow_meta")
+CACHE_DB = os.environ.get(
+    "CACHE_DB", "/var/lib/nfsen-traffic-api/cache.sqlite")
 
 
 # ---------------------------------------------------------------- dates
@@ -224,47 +228,52 @@ def available_nfcapd_files(start, end):
     return [path for _stamp, path in found]
 
 
-def run_nfdump(ifindex, start, end):
-    """Run nfdump over the existing nfcapd files and return CSV text.
+# ------------------------------------------------------- traffic engine
+#
+# Performance design: nfcapd buckets (5 minutes) are read one by one,
+# aggregated inside nfdump itself (-A in,out), and the per-interface
+# totals of every finished bucket are cached in SQLite. A repeated or
+# overlapping request therefore only reads buckets that are new since
+# the last request; polling every 5 minutes costs one bucket read.
+# One pass serves any number of interfaces (batch), and a lock makes
+# concurrent identical requests share the work instead of stampeding.
 
-    One invocation per directory with -R first:last: repeated -r flags
-    do NOT accumulate in nfdump (only one file gets read), and buckets
-    live in YYYY/MM/DD subdirectories, so group by directory.
+_cache_lock = threading.Lock()
+
+
+def _cache_conn():
+    os.makedirs(os.path.dirname(CACHE_DB), exist_ok=True)
+    conn = sqlite3.connect(CACHE_DB, timeout=60)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS bucket_totals ("
+        " bucket TEXT NOT NULL, size INTEGER NOT NULL,"
+        " mtime INTEGER NOT NULL, ifindex INTEGER NOT NULL,"
+        " upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL,"
+        " upload_packets INTEGER NOT NULL,"
+        " download_packets INTEGER NOT NULL, flows INTEGER NOT NULL,"
+        " PRIMARY KEY (bucket, ifindex))")
+    return conn
+
+
+def _filter_for(ifindexes):
+    parts = []
+    for ifindex in sorted(ifindexes):
+        parts.append("in if %d or out if %d" % (ifindex, ifindex))
+    return " or ".join(parts)
+
+
+def _parse_multi(csv_text, ifindexes, start=None, end=None):
+    """Sum upload/download per ifindex from nfdump CSV.
+
+    Works for both raw flow rows and -A in,out aggregated rows.
+    When start/end are given, partially overlapping flows are prorated.
+    Returns {ifindex: [up, down, up_pkt, down_pkt, flows]}.
     """
-    files = available_nfcapd_files(start, end)
-    if not files:
-        return ""  # no flow files in range: zero traffic
-    by_dir = {}
-    for path in files:
-        by_dir.setdefault(os.path.dirname(path), []).append(
-            os.path.basename(path))
-    flow_filter = "in if %d or out if %d" % (ifindex, ifindex)
-    outputs = []
-    for directory in sorted(by_dir):
-        names = sorted(by_dir[directory])
-        range_arg = os.path.join(directory, names[0]) + ":" + names[-1]
-        cmd = [NFDUMP_BIN, "-R", range_arg, "-o", "csv", flow_filter]
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=600)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                "nfdump failed: %s" % (proc.stderr.strip()[:500],))
-        outputs.append(proc.stdout)
-    return "\n".join(outputs)
-
-
-def parse_nfdump_csv(csv_text, ifindex, start, end):
-    """Sum upload/download bytes from nfdump CSV output.
-
-    Flows partially overlapping [start, end] are prorated by the
-    overlapping fraction of their duration.
-    """
-    upload = download = 0.0
-    upload_packets = download_packets = 0.0
-    flows = 0
+    totals = {i: [0.0, 0.0, 0.0, 0.0, 0] for i in ifindexes}
     reader = csv.DictReader(io.StringIO(csv_text))
     if reader.fieldnames is None:
-        return upload, download, upload_packets, download_packets, flows
+        return totals
     fields = {f.strip().lower(): f for f in reader.fieldnames if f}
 
     def col(row, *names):
@@ -281,57 +290,143 @@ def parse_nfdump_csv(csv_text, ifindex, start, end):
             out_if = int(float(col(row, "out", "output", "outif") or -1))
             nbytes = float(col(row, "ibyt", "bytes", "octets") or 0)
             npackets = float(col(row, "ipkt", "packets") or 0)
+            nflows = float(col(row, "fl", "flows") or 1)
         except (TypeError, ValueError):
             continue
-        if in_if != ifindex and out_if != ifindex:
+        if in_if not in totals and out_if not in totals:
             continue
         fraction = 1.0
-        ts_raw = col(row, "ts", "tstart", "start")
-        te_raw = col(row, "te", "tend", "end")
-        if ts_raw and te_raw:
+        if start is not None and end is not None:
+            ts_raw = col(row, "ts", "tstart", "start")
+            te_raw = col(row, "te", "tend", "end")
+            if ts_raw and te_raw:
+                try:
+                    ts = datetime.strptime(
+                        ts_raw.strip(), "%Y-%m-%d %H:%M:%S.%f")
+                    te = datetime.strptime(
+                        te_raw.strip(), "%Y-%m-%d %H:%M:%S.%f")
+                    total = (te - ts).total_seconds()
+                    if total > 0:
+                        overlap = (min(te, end)
+                                   - max(ts, start)).total_seconds()
+                        fraction = max(0.0, min(1.0, overlap / total))
+                except ValueError:
+                    fraction = 1.0
+            if fraction <= 0:
+                continue
+        for ifindex, slot in ((in_if, 0), (out_if, 1)):
+            if ifindex in totals:
+                totals[ifindex][slot] += nbytes * fraction
+                totals[ifindex][slot + 2] += npackets * fraction
+                if slot == 0 or in_if not in totals:
+                    totals[ifindex][4] += nflows * fraction
+    return totals
+
+
+def _run_bucket(path, ifindexes, aggregated=True):
+    cmd = [NFDUMP_BIN, "-r", path]
+    if aggregated:
+        cmd += ["-A", "in,out"]
+    cmd += ["-o", "csv", _filter_for(ifindexes)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        if aggregated:  # very old nfdump: fall back to raw rows
+            return _run_bucket(path, ifindexes, aggregated=False)
+        raise RuntimeError(
+            "nfdump failed: %s" % (proc.stderr.strip()[:500],))
+    return proc.stdout
+
+
+def traffic_batch(interfaces, start, end):
+    """Totals for many interfaces in one cached, chunked pass."""
+    resolved = []
+    for interface in interfaces:
+        item = resolve_interface(str(interface))
+        if item is None:
+            resolved.append((str(interface), None))
+        else:
+            resolved.append((str(interface), item))
+    ifindexes = {item[1] for _name, item in resolved if item}
+    totals = {i: [0.0, 0.0, 0.0, 0.0, 0] for i in ifindexes}
+    if ifindexes:
+        files = available_nfcapd_files(start, end)
+        with _cache_lock:
+            conn = _cache_conn()
             try:
-                ts = datetime.strptime(ts_raw.strip(), "%Y-%m-%d %H:%M:%S.%f")
-                te = datetime.strptime(te_raw.strip(), "%Y-%m-%d %H:%M:%S.%f")
-                total = (te - ts).total_seconds()
-                if total > 0:
-                    overlap = (min(te, end) - max(ts, start)).total_seconds()
-                    fraction = max(0.0, min(1.0, overlap / total))
-            except ValueError:
-                fraction = 1.0
-        if fraction <= 0:
+                for path in files:
+                    stamp = os.path.basename(path).split(".", 1)[1]
+                    bucket_start = datetime.strptime(stamp, "%Y%m%d%H%M")
+                    bucket_end = bucket_start + timedelta(minutes=5)
+                    full = (bucket_start >= start
+                            and bucket_end <= end + timedelta(seconds=1))
+                    stat = os.stat(path)
+                    if full:
+                        rows = conn.execute(
+                            "SELECT ifindex, upload_bytes, download_bytes,"
+                            " upload_packets, download_packets, flows"
+                            " FROM bucket_totals WHERE bucket=? AND size=?"
+                            " AND mtime=?",
+                            (path, stat.st_size, int(stat.st_mtime))
+                        ).fetchall()
+                        cached = {r[0]: r[1:] for r in rows}
+                        missing = ifindexes - set(cached)
+                        if missing:
+                            fresh = _parse_multi(
+                                _run_bucket(path, missing), missing)
+                            for ifindex, vals in fresh.items():
+                                cached[ifindex] = tuple(
+                                    int(round(v)) for v in vals)
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO bucket_totals"
+                                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (path, stat.st_size,
+                                     int(stat.st_mtime), ifindex,
+                                     *cached[ifindex]))
+                            conn.commit()
+                        for ifindex in ifindexes:
+                            vals = cached[ifindex]
+                            for slot in range(5):
+                                totals[ifindex][slot] += vals[slot]
+                    else:
+                        # Edge bucket: prorate flows, do not cache.
+                        part = _parse_multi(
+                            _run_bucket(path, ifindexes, aggregated=False),
+                            ifindexes, start, end)
+                        for ifindex in ifindexes:
+                            for slot in range(5):
+                                totals[ifindex][slot] += part[ifindex][slot]
+            finally:
+                conn.close()
+    results = []
+    for name, item in resolved:
+        if item is None:
+            results.append({"interface": name,
+                            "error": "interface not found"})
             continue
-        flows += 1
-        if in_if == ifindex:
-            upload += nbytes * fraction
-            upload_packets += npackets * fraction
-        if out_if == ifindex:
-            download += nbytes * fraction
-            download_packets += npackets * fraction
-    return upload, download, upload_packets, download_packets, flows
+        router, ifindex, label = item
+        up, down, up_pkt, down_pkt, flows = totals[ifindex]
+        results.append({
+            "router": router,
+            "interface": label.split(" (")[0].strip(),
+            "label": label,
+            "ifindex": ifindex,
+            "from": start.strftime("%Y-%m-%d %H:%M:%S"),
+            "to": end.strftime("%Y-%m-%d %H:%M:%S"),
+            "upload_bytes": int(round(up)),
+            "download_bytes": int(round(down)),
+            "total_bytes": int(round(up + down)),
+            "upload_packets": int(round(up_pkt)),
+            "download_packets": int(round(down_pkt)),
+            "flows": int(flows + 0.5),
+        })
+    return results
 
 
 def traffic(interface, start, end):
-    resolved = resolve_interface(interface)
-    if resolved is None:
+    result = traffic_batch([interface], start, end)[0]
+    if "error" in result:
         raise KeyError(interface)
-    router, ifindex, label = resolved
-    csv_text = run_nfdump(ifindex, start, end)
-    up, down, up_pkt, down_pkt, flows = parse_nfdump_csv(
-        csv_text, ifindex, start, end)
-    return {
-        "router": router,
-        "interface": label.split(" (")[0].strip(),
-        "label": label,
-        "ifindex": ifindex,
-        "from": start.strftime("%Y-%m-%d %H:%M:%S"),
-        "to": end.strftime("%Y-%m-%d %H:%M:%S"),
-        "upload_bytes": int(round(up)),
-        "download_bytes": int(round(down)),
-        "total_bytes": int(round(up + down)),
-        "upload_packets": int(round(up_pkt)),
-        "download_packets": int(round(down_pkt)),
-        "flows": flows,
-    }
+    return result
 
 
 # ------------------------------------------------------------------ http
@@ -360,6 +455,34 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             token = self.headers.get("X-API-Token", "").strip()
         return bool(token) and hmac.compare_digest(token, API_TOKEN)
+
+    def handle_batch(self, params):
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        interfaces = params.get("interfaces") or params.get("interface")
+        if isinstance(interfaces, str):
+            interfaces = [x.strip() for x in interfaces.split(",")
+                          if x.strip()]
+        start_raw = params.get("from") or params.get("start") or params.get("date_from")
+        end_raw = params.get("to") or params.get("end") or params.get("date_to")
+        if not interfaces or not start_raw or not end_raw:
+            return self.send_json(400, {
+                "error": "interfaces, from and to are required"})
+        try:
+            start = parse_datetime(start_raw)
+            end = parse_datetime(end_raw, end_of_day=True)
+        except ValueError as exc:
+            return self.send_json(400, {"error": str(exc)})
+        if end < start:
+            return self.send_json(400, {"error": "to is before from"})
+        try:
+            results = traffic_batch(list(interfaces), start, end)
+        except Exception as exc:
+            return self.send_json(500, {"error": str(exc)})
+        return self.send_json(200, {
+            "from": start.strftime("%Y-%m-%d %H:%M:%S"),
+            "to": end.strftime("%Y-%m-%d %H:%M:%S"),
+            "results": results})
 
     def handle_traffic(self, params):
         if not self.authorized():
@@ -393,6 +516,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/api/v1/traffic", "/traffic"):
             params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             return self.handle_traffic(params)
+        if parsed.path in ("/api/v1/traffic/batch", "/traffic/batch"):
+            params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            return self.handle_batch(params)
         if parsed.path in ("/api/v1/interfaces", "/interfaces"):
             if not self.authorized():
                 return self.send_json(401, {"error": "unauthorized"})
@@ -411,7 +537,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/v1/traffic", "/traffic"):
+        if parsed.path not in ("/api/v1/traffic", "/traffic",
+                               "/api/v1/traffic/batch", "/traffic/batch"):
             return self.send_json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -419,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             params = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return self.send_json(400, {"error": "invalid JSON body"})
+        if parsed.path.endswith("/batch"):
+            return self.handle_batch(params)
         return self.handle_traffic(params)
 
 

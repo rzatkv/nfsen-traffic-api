@@ -67,9 +67,11 @@ EnvironmentFile=/etc/nfsen-traffic-api.env
 ExecStart=/usr/bin/python3 /opt/nfsen-traffic-api/app.py
 Restart=on-failure
 RestartSec=3
-# The API only reads nfcapd files and the interfaces env file.
+# Reads nfcapd files; writes only its bucket cache under /var/lib.
 ProtectSystem=strict
 ReadOnlyPaths=/data/nfsen-ng /etc/nfsen-ng-interfaces.env
+StateDirectory=nfsen-traffic-api
+ReadWritePaths=/var/lib/nfsen-traffic-api
 PrivateTmp=true
 NoNewPrivileges=true
 
