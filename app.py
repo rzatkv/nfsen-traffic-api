@@ -205,12 +205,34 @@ def nfcapd_stamp(dt):
     return dt.strftime("%Y%m%d%H%M")
 
 
+def available_nfcapd_range(start, end):
+    """Clamp [start, end] to nfcapd files that actually exist on disk.
+
+    nfdump -R fails hard when the first file of the range is missing,
+    so pick the first/last existing bucket inside the requested range.
+    Returns (first_stamp, last_stamp) or None when there is no data.
+    """
+    lo = nfcapd_stamp(start - timedelta(minutes=5))
+    hi = nfcapd_stamp(end)
+    stamps = []
+    for root, _dirs, files in os.walk(NFLOW_DIR):
+        for name in files:
+            m = re.fullmatch(r"nfcapd\.(\d{12})", name)
+            if m and lo <= m.group(1) <= hi:
+                stamps.append(m.group(1))
+    if not stamps:
+        return None
+    stamps.sort()
+    return stamps[0], stamps[-1]
+
+
 def run_nfdump(ifindex, start, end):
     """Run nfdump over the nfcapd file range and return CSV text."""
-    # nfcapd files are 5-minute buckets named by their start time.
-    first = start - timedelta(minutes=5)
+    available = available_nfcapd_range(start, end)
+    if available is None:
+        return ""  # no flow files in range: zero traffic
     range_arg = "%s/nfcapd.%s:nfcapd.%s" % (
-        NFLOW_DIR, nfcapd_stamp(first), nfcapd_stamp(end))
+        NFLOW_DIR, available[0], available[1])
     flow_filter = "in if %d or out if %d" % (ifindex, ifindex)
     cmd = [NFDUMP_BIN, "-R", range_arg, "-o", "csv", flow_filter]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
