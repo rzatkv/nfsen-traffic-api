@@ -150,3 +150,16 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 GRANT SELECT, INSERT, UPDATE, DELETE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
 FLUSH PRIVILEGES;
 ```
+
+## همگام‌سازی خودکار با پنل nfsen-ng
+
+پنل nfsen-ng لیست اینترفیس‌ها را از متغیر `NFSEN_INTERFACES` فقط هنگام
+استارت سرویس می‌خواند؛ پس تغییر جدول MySQL به‌تنهایی در پنل دیده نمی‌شود.
+برای همین بعد از هر افزودن/ویرایش/حذف موفق، API فایل
+`/var/lib/nfsen-traffic-api/reload-interfaces` را لمس می‌کند و واحد
+`nfsen-interfaces-sync.path` که اسکریپت نصب می‌سازد، فایل
+`/etc/nfsen-ng-interfaces.env` را با
+`/usr/local/bin/update-nfsen-interfaces.sh` دوباره تولید و سرویس
+`nfsen-ng` را ری‌استارت می‌کند. پاسخ متدهای نوشتن فیلد
+`nfsen_reload_requested` دارد. ری‌استارت فقط پنل/ایمپورتر nfsen-ng است و
+جمع‌آوری nfcapd قطع نمی‌شود.

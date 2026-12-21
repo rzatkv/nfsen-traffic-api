@@ -64,6 +64,12 @@ MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
 MYSQL_DB = os.environ.get("MYSQL_DB", "netflow_meta")
 CACHE_DB = os.environ.get(
     "CACHE_DB", "/var/lib/nfsen-traffic-api/cache.sqlite")
+# nfsen-ng reads NFSEN_INTERFACES only at service start, so after an
+# interface create/update/delete the API touches this trigger file and
+# the nfsen-interfaces-sync.path unit (installed by install.sh)
+# regenerates /etc/nfsen-ng-interfaces.env and restarts nfsen-ng.
+RELOAD_TRIGGER = os.environ.get(
+    "RELOAD_TRIGGER", "/var/lib/nfsen-traffic-api/reload-interfaces")
 
 
 # ---------------------------------------------------------------- dates
@@ -402,6 +408,22 @@ def update_interface(ifindex, params):
     return (_interface_row(new_router, new_ifindex)
             or _row_dict(new_router, new_ifindex, new_ifname,
                          description))
+
+
+def request_nfsen_reload():
+    """Ask the sync unit to refresh nfsen-ng; True when queued."""
+    try:
+        directory = os.path.dirname(RELOAD_TRIGGER)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        # Write in place (no rename) so the systemd PathModified
+        # watch on this exact file keeps firing.
+        with open(RELOAD_TRIGGER, "w", encoding="utf-8") as fh:
+            fh.write(datetime.now().isoformat() + "\n")
+        return True
+    except OSError as exc:
+        sys.stderr.write("reload trigger failed: %s\n" % exc)
+        return False
 
 
 def delete_interface(ifindex, params):
@@ -789,7 +811,9 @@ class Handler(BaseHTTPRequestHandler):
                 row = create_interface(params)
             except InterfaceError as exc:
                 return self.send_json(exc.status, {"error": exc.message})
-            return self.send_json(201, {"ok": True, "interface": row})
+            return self.send_json(201, {"ok": True, "interface": row,
+                                        "nfsen_reload_requested":
+                                        request_nfsen_reload()})
         if parsed.path not in ("/api/v1/traffic", "/traffic",
                                "/api/v1/traffic/batch", "/traffic/batch"):
             return self.send_json(404, {"error": "not found"})
@@ -819,7 +843,9 @@ class Handler(BaseHTTPRequestHandler):
             row = update_interface(ifindex, params)
         except InterfaceError as exc:
             return self.send_json(exc.status, {"error": exc.message})
-        return self.send_json(200, {"ok": True, "interface": row})
+        return self.send_json(200, {"ok": True, "interface": row,
+                                    "nfsen_reload_requested":
+                                    request_nfsen_reload()})
 
     def do_PUT(self):
         return self.handle_update_interface()
@@ -847,7 +873,9 @@ class Handler(BaseHTTPRequestHandler):
             row = delete_interface(ifindex, params)
         except InterfaceError as exc:
             return self.send_json(exc.status, {"error": exc.message})
-        return self.send_json(200, {"ok": True, "deleted": row})
+        return self.send_json(200, {"ok": True, "deleted": row,
+                                    "nfsen_reload_requested":
+                                    request_nfsen_reload()})
 
 
 def main():

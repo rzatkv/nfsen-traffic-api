@@ -80,7 +80,35 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
+# nfsen-ng reads NFSEN_INTERFACES only at service start. After an
+# interface create/update/delete the API touches the trigger file and
+# this path unit regenerates the env file and restarts nfsen-ng, so
+# the panel picks the change up without a manual restart.
+mkdir -p /var/lib/nfsen-traffic-api
+touch /var/lib/nfsen-traffic-api/reload-interfaces
+cat > /etc/systemd/system/nfsen-interfaces-sync.service <<'EOF'
+[Unit]
+Description=Sync nfsen-ng interfaces after API change
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'sleep 2; if [ -x /usr/local/bin/update-nfsen-interfaces.sh ]; then /usr/local/bin/update-nfsen-interfaces.sh; fi; systemctl restart nfsen-ng.service'
+EOF
+cat > /etc/systemd/system/nfsen-interfaces-sync.path <<'EOF'
+[Unit]
+Description=Watch for NfSen interface changes from the API
+
+[Path]
+PathModified=/var/lib/nfsen-traffic-api/reload-interfaces
+Unit=nfsen-interfaces-sync.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 systemctl daemon-reload
+systemctl enable --now nfsen-interfaces-sync.path
 systemctl enable nfsen-traffic-api
 systemctl restart nfsen-traffic-api
 sleep 1

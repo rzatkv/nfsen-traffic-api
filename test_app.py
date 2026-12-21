@@ -197,6 +197,19 @@ class InterfaceCrud(unittest.TestCase):
             app.delete_interface(999, {})
         self.assertEqual(ctx.exception.status, 404)
 
+    def test_reload_trigger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = app.RELOAD_TRIGGER
+            app.RELOAD_TRIGGER = os.path.join(tmp, "reload-interfaces")
+            try:
+                self.assertTrue(app.request_nfsen_reload())
+                self.assertTrue(os.path.exists(app.RELOAD_TRIGGER))
+                first = open(app.RELOAD_TRIGGER).read()
+                self.assertTrue(app.request_nfsen_reload())
+                self.assertTrue(open(app.RELOAD_TRIGGER).read() >= first)
+            finally:
+                app.RELOAD_TRIGGER = old
+
 
 if __name__ == "__main__":
     unittest.main()
