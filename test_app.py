@@ -116,5 +116,76 @@ class TestBatchCache(unittest.TestCase):
             self.assertEqual(len(open(calls).read().splitlines()), 2)
 
 
+class InterfaceCrud(unittest.TestCase):
+    def setUp(self):
+        self.queries = []
+        self.rows = [app._row_dict("Cisco7606", 60,
+                                   "Port-channel2.1351", "RESPINA-IXP")]
+        self.old_query = app._mysql_query
+        app._mysql_query = self.fake_query
+
+    def tearDown(self):
+        app._mysql_query = self.old_query
+
+    def fake_query(self, query):
+        self.queries.append(query)
+        if query.startswith("SELECT"):
+            rows = self.rows
+            if "ifindex = " in query:
+                wanted = int(query.rsplit("ifindex = ", 1)[1]
+                             .split()[0])
+                rows = [r for r in rows if r["ifindex"] == wanted]
+            elif "ifname = " in query:
+                rows = [r for r in rows
+                        if ("'%s'" % r["ifname"]) in query]
+            return "".join(
+                "%s\t%d\t%s\t%s\n" % (r["router"], r["ifindex"],
+                                      r["ifname"], r["description"])
+                for r in rows)
+        return ""
+
+    def test_list_from_mysql(self):
+        items = app.list_interfaces_mysql()
+        self.assertEqual(items[0]["ifindex"], 60)
+        self.assertEqual(items[0]["interface_name"],
+                         "Port-channel2.1351")
+        self.assertEqual(items[0]["description"], "RESPINA-IXP")
+
+    def test_create(self):
+        row = app.create_interface(
+            {"ifindex": 84, "interface_name": "Port-channel2.2026",
+             "description": "Customer-A"})
+        self.assertTrue(any(q.startswith("INSERT INTO interfaces")
+                            for q in self.queries))
+        self.assertEqual(row["ifindex"], 84)
+
+    def test_create_duplicate_rejected(self):
+        with self.assertRaises(app.InterfaceError) as ctx:
+            app.create_interface(
+                {"ifindex": 60, "interface_name": "Port-channel9.1"})
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_create_invalid_rejected(self):
+        with self.assertRaises(app.InterfaceError):
+            app.create_interface(
+                {"ifindex": "x", "interface_name": "Port-channel9.1"})
+        with self.assertRaises(app.InterfaceError):
+            app.create_interface(
+                {"ifindex": 90, "interface_name": "bad;name"})
+
+    def test_update(self):
+        row = app.update_interface(
+            60, {"interface_name": "Port-channel2.1352",
+                 "description": "New-Desc"})
+        self.assertTrue(any(q.startswith("UPDATE interfaces SET")
+                            for q in self.queries))
+        self.assertEqual(row["ifindex"], 60)
+
+    def test_update_missing_rejected(self):
+        with self.assertRaises(app.InterfaceError) as ctx:
+            app.update_interface(999, {"description": "x"})
+        self.assertEqual(ctx.exception.status, 404)
+
+
 if __name__ == "__main__":
     unittest.main()

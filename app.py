@@ -30,7 +30,8 @@ Configuration (environment variables):
   MYSQL_BIN        default mysql
   MYSQL_HOST       default localhost
   MYSQL_USER       default nfsen_api
-  MYSQL_PASSWORD   password of MYSQL_USER (read-only SELECT is enough)
+  MYSQL_PASSWORD   password of MYSQL_USER (SELECT for traffic/list;
+                   INSERT, UPDATE also needed for interface create/edit)
   MYSQL_DB         default netflow_meta
 """
 
@@ -202,6 +203,205 @@ def resolve_interface(name):
         if label == name:
             return router, ifindex, label
     return None
+
+
+# ------------------------------------------------- interface CRUD (MySQL)
+# Additive only: list / create / update rows of netflow_meta.interfaces.
+# The traffic paths above are untouched. Writing needs INSERT/UPDATE
+# grants for MYSQL_USER (install.sh grants them; older installs need
+# the one-time GRANT from the README).
+
+class InterfaceError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _mysql_query(query):
+    """Run one SQL statement via the mysql CLI; return stdout text."""
+    env = dict(os.environ)
+    if MYSQL_PASSWORD:
+        env["MYSQL_PWD"] = MYSQL_PASSWORD
+    cmd = [MYSQL_BIN, "-h", MYSQL_HOST, "-u", MYSQL_USER,
+           "-D", MYSQL_DB, "-N", "-B", "-e", query]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=15, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InterfaceError(503, "mysql unavailable: %s" % exc)
+    if proc.returncode != 0:
+        raise InterfaceError(
+            503, "mysql error: %s" % proc.stderr.strip()[:300])
+    return proc.stdout
+
+
+def _sql_str(value):
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+_IFNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+
+
+def _valid_ifindex(value):
+    if isinstance(value, bool) or value is None:
+        raise InterfaceError(400, "ifindex is required (positive integer)")
+    try:
+        ifindex = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise InterfaceError(400, "ifindex must be a positive integer")
+    if not 1 <= ifindex <= 2147483647:
+        raise InterfaceError(400, "ifindex must be a positive integer")
+    return ifindex
+
+
+def _valid_name(value, field):
+    name = str(value or "").strip()
+    if not _IFNAME_RE.match(name):
+        raise InterfaceError(400, "%s is invalid" % field)
+    return name
+
+
+def _valid_description(value):
+    text = "" if value is None else str(value).strip()
+    if len(text) > 255 or any(c in text for c in "\t\r\n\0"):
+        raise InterfaceError(400, "description is invalid")
+    return text
+
+
+def _row_dict(router, ifindex, ifname, description):
+    label = ifname
+    if description:
+        label = "%s (%s)" % (ifname, description.replace(":", "-"))
+    return {"router": router, "router_name": router,
+            "ifindex": ifindex, "interface": ifname,
+            "interface_name": ifname, "ifname": ifname,
+            "description": description, "label": label}
+
+
+def _parse_interface_rows(stdout):
+    rows = []
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        router, ifindex, ifname, description = parts
+        try:
+            ifindex = int(ifindex)
+        except ValueError:
+            continue
+        rows.append(_row_dict(router, ifindex, ifname, description))
+    return rows
+
+
+_INTERFACE_COLS = ("router_name, ifindex, ifname, "
+                   "IFNULL(description, '')")
+
+
+def list_interfaces_mysql():
+    """All interfaces from MySQL, or None when MySQL is unreachable."""
+    try:
+        stdout = _mysql_query(
+            "SELECT %s FROM interfaces ORDER BY router_name, ifindex"
+            % _INTERFACE_COLS)
+    except InterfaceError:
+        return None
+    return _parse_interface_rows(stdout)
+
+
+def _interface_row(router, ifindex):
+    rows = _parse_interface_rows(_mysql_query(
+        "SELECT %s FROM interfaces WHERE router_name = %s "
+        "AND ifindex = %d LIMIT 1"
+        % (_INTERFACE_COLS, _sql_str(router), ifindex)))
+    return rows[0] if rows else None
+
+
+def _interface_by_name(router, ifname):
+    rows = _parse_interface_rows(_mysql_query(
+        "SELECT %s FROM interfaces WHERE router_name = %s "
+        "AND ifname = %s LIMIT 1"
+        % (_INTERFACE_COLS, _sql_str(router), _sql_str(ifname))))
+    return rows[0] if rows else None
+
+
+def _params_router(params):
+    return _valid_name(params.get("router_name")
+                       or params.get("router") or ROUTER_NAME,
+                       "router_name")
+
+
+def _params_ifname(params, required=True):
+    value = (params.get("interface_name") or params.get("ifname")
+             or params.get("interface"))
+    if value is None and not required:
+        return None
+    return _valid_name(value, "interface_name")
+
+
+def create_interface(params):
+    """Insert one interface row; returns the stored row."""
+    if not isinstance(params, dict):
+        raise InterfaceError(400, "JSON object body is required")
+    router = _params_router(params)
+    ifindex = _valid_ifindex(params.get("ifindex"))
+    ifname = _params_ifname(params)
+    description = _valid_description(params.get("description"))
+    if _interface_row(router, ifindex) is not None:
+        raise InterfaceError(
+            409, "ifindex %d already exists for router %s"
+            % (ifindex, router))
+    if _interface_by_name(router, ifname) is not None:
+        raise InterfaceError(
+            409, "interface %s already exists for router %s"
+            % (ifname, router))
+    _mysql_query(
+        "INSERT INTO interfaces (router_name, ifindex, ifname, "
+        "description) VALUES (%s, %d, %s, %s)"
+        % (_sql_str(router), ifindex, _sql_str(ifname),
+           _sql_str(description)))
+    return (_interface_row(router, ifindex)
+            or _row_dict(router, ifindex, ifname, description))
+
+
+def update_interface(ifindex, params):
+    """Update the row (router_name, ifindex); returns the stored row."""
+    if not isinstance(params, dict):
+        raise InterfaceError(400, "JSON object body is required")
+    ifindex = _valid_ifindex(ifindex)
+    router = _params_router(params)
+    existing = _interface_row(router, ifindex)
+    if existing is None:
+        raise InterfaceError(
+            404, "interface with ifindex %d not found for router %s"
+            % (ifindex, router))
+    new_router = (_valid_name(params["new_router_name"], "router_name")
+                  if params.get("new_router_name") else router)
+    new_ifindex = (_valid_ifindex(params["new_ifindex"])
+                   if params.get("new_ifindex") is not None else ifindex)
+    new_ifname = _params_ifname(params, required=False) or existing["ifname"]
+    description = (_valid_description(params["description"])
+                   if "description" in params
+                   else existing["description"])
+    if (new_router, new_ifindex) != (router, ifindex) and \
+            _interface_row(new_router, new_ifindex) is not None:
+        raise InterfaceError(
+            409, "ifindex %d already exists for router %s"
+            % (new_ifindex, new_router))
+    if (new_router, new_ifname) != (router, existing["ifname"]) and \
+            _interface_by_name(new_router, new_ifname) is not None:
+        raise InterfaceError(
+            409, "interface %s already exists for router %s"
+            % (new_ifname, new_router))
+    _mysql_query(
+        "UPDATE interfaces SET router_name = %s, ifindex = %d, "
+        "ifname = %s, description = %s "
+        "WHERE router_name = %s AND ifindex = %d"
+        % (_sql_str(new_router), new_ifindex, _sql_str(new_ifname),
+           _sql_str(description), _sql_str(router), ifindex))
+    return (_interface_row(new_router, new_ifindex)
+            or _row_dict(new_router, new_ifindex, new_ifname,
+                         description))
 
 
 # ---------------------------------------------------------------- nfdump
@@ -533,6 +733,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/api/v1/interfaces", "/interfaces"):
             if not self.authorized():
                 return self.send_json(401, {"error": "unauthorized"})
+            items = list_interfaces_mysql()
+            if items is not None:
+                return self.send_json(200, {"interfaces": items,
+                                            "source": "mysql"})
             items = []
             seen = set()
             for ifname, (router, ifindex, label) in all_interfaces().items():
@@ -543,23 +747,68 @@ class Handler(BaseHTTPRequestHandler):
                               "interface": label.split(" (")[0].strip(),
                               "label": label})
             items.sort(key=lambda x: x["ifindex"])
-            return self.send_json(200, {"interfaces": items})
+            return self.send_json(200, {"interfaces": items,
+                                        "source": "env"})
         return self.send_json(404, {"error": "not found"})
 
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        if parsed.path not in ("/api/v1/traffic", "/traffic",
-                               "/api/v1/traffic/batch", "/traffic/batch"):
-            return self.send_json(404, {"error": "not found"})
+    def read_json_body(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
-            params = json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return self.send_json(400, {"error": "invalid JSON body"})
+            self.send_json(400, {"error": "invalid JSON body"})
+            return None
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/api/v1/interfaces", "/interfaces"):
+            if not self.authorized():
+                return self.send_json(401, {"error": "unauthorized"})
+            params = self.read_json_body()
+            if params is None:
+                return
+            try:
+                row = create_interface(params)
+            except InterfaceError as exc:
+                return self.send_json(exc.status, {"error": exc.message})
+            return self.send_json(201, {"ok": True, "interface": row})
+        if parsed.path not in ("/api/v1/traffic", "/traffic",
+                               "/api/v1/traffic/batch", "/traffic/batch"):
+            return self.send_json(404, {"error": "not found"})
+        params = self.read_json_body()
+        if params is None:
+            return
         if parsed.path.endswith("/batch"):
             return self.handle_batch(params)
         return self.handle_traffic(params)
+
+    def handle_update_interface(self):
+        parsed = urlparse(self.path)
+        match = re.match(r"^/(?:api/v1/)?interfaces(?:/(\d+))?$",
+                         parsed.path)
+        if not match:
+            return self.send_json(404, {"error": "not found"})
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        params = self.read_json_body()
+        if params is None:
+            return
+        if not isinstance(params, dict):
+            return self.send_json(400,
+                                  {"error": "JSON object body is required"})
+        ifindex = match.group(1) or params.get("ifindex")
+        try:
+            row = update_interface(ifindex, params)
+        except InterfaceError as exc:
+            return self.send_json(exc.status, {"error": exc.message})
+        return self.send_json(200, {"ok": True, "interface": row})
+
+    def do_PUT(self):
+        return self.handle_update_interface()
+
+    def do_PATCH(self):
+        return self.handle_update_interface()
 
 
 def main():

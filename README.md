@@ -21,8 +21,8 @@ sudo bash install.sh
 ```
 
 اسکریپت نصب توکن API را تولید و چاپ می‌کند و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند.
-همچنین کاربر فقط‌خواندنی `nfsen_api` را در MySQL می‌سازد (فقط `SELECT` روی جدول
-`netflow_meta.interfaces`)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
+همچنین کاربر `nfsen_api` را در MySQL می‌سازد (`SELECT, INSERT, UPDATE` روی جدول
+`netflow_meta.interfaces`؛ برای ترافیک و لیست فقط `SELECT` لازم است و دو دسترسی دیگر برای افزودن/ویرایش اینترفیس‌اند)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
 یک بار با پسورد روت MySQL اجرا کنید.
 
 ## توکن تست
@@ -86,7 +86,7 @@ curl -H "Authorization: Bearer <TOKEN>" \
 | `ROUTER_NAME` | `Cisco7606` |
 | `MYSQL_HOST` | `localhost` |
 | `MYSQL_USER` | `nfsen_api` |
-| `MYSQL_PASSWORD` | پسورد کاربر فقط‌خواندنی MySQL |
+| `MYSQL_PASSWORD` | پسورد کاربر MySQL |
 | `MYSQL_DB` | `netflow_meta` |
 
 ## نکته
@@ -112,3 +112,37 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 هم‌پوشان فقط فایل‌های جدید از آخرین درخواست را می‌خواند؛ پس بررسی هر
 پنج دقیقه فقط هزینه‌ی خواندن یک فایل تازه را دارد و درخواست‌های هم‌زمان
 هم کار را بین خودشان تقسیم نمی‌کنند، منتظر همان محاسبه می‌مانند.
+
+## مدیریت اینترفیس‌ها (MySQL)
+
+هر سه متد با همان توکن Bearer کار می‌کنند و مستقیم روی جدول
+`netflow_meta.interfaces` می‌خوانند/می‌نویسند:
+
+```bash
+# لیست اینترفیس‌ها از MySQL
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8088/api/v1/interfaces
+
+# افزودن اینترفیس جدید (router_name و description اختیاری‌اند؛
+# router_name پیش‌فرض همان ROUTER_NAME است)
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"ifindex":84,"interface_name":"Port-channel2.2026","description":"Customer-A"}' \
+  http://127.0.0.1:8088/api/v1/interfaces
+
+# ویرایش اینترفیس (با ifindex در آدرس؛ PUT و PATCH هر دو کار می‌کنند)
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"interface_name":"Port-channel2.2027","description":"Customer-B"}' \
+  http://127.0.0.1:8088/api/v1/interfaces/84
+```
+
+در ویرایش، برای عوض‌کردن خود ifIndex فیلد `new_ifindex` و برای عوض‌کردن روتر
+فیلد `new_router_name` را بفرستید. ifIndex یا نام تکراری برای همان روتر با
+خطای `409` رد می‌شود و ویرایش رکورد ناموجود `404` می‌دهد.
+
+نصب‌های قدیمی که کاربر `nfsen_api` فقط `SELECT` دارد، برای افزودن/ویرایش یک بار
+این دستور را با روت MySQL اجرا کنند (یا `install.sh` را دوباره اجرا کنند):
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
+FLUSH PRIVILEGES;
+```
