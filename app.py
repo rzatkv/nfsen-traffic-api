@@ -31,7 +31,7 @@ Configuration (environment variables):
   MYSQL_HOST       default localhost
   MYSQL_USER       default nfsen_api
   MYSQL_PASSWORD   password of MYSQL_USER (SELECT for traffic/list;
-                   INSERT, UPDATE also needed for interface create/edit)
+                   INSERT, UPDATE, DELETE also needed for interface create/edit)
   MYSQL_DB         default netflow_meta
 """
 
@@ -402,6 +402,23 @@ def update_interface(ifindex, params):
     return (_interface_row(new_router, new_ifindex)
             or _row_dict(new_router, new_ifindex, new_ifname,
                          description))
+
+
+def delete_interface(ifindex, params):
+    """Delete the row (router_name, ifindex); returns the deleted row."""
+    if not isinstance(params, dict):
+        params = {}
+    ifindex = _valid_ifindex(ifindex)
+    router = _params_router(params)
+    existing = _interface_row(router, ifindex)
+    if existing is None:
+        raise InterfaceError(
+            404, "interface with ifindex %d not found for router %s"
+            % (ifindex, router))
+    _mysql_query(
+        "DELETE FROM interfaces WHERE router_name = %s AND ifindex = %d"
+        % (_sql_str(router), ifindex))
+    return existing
 
 
 # ---------------------------------------------------------------- nfdump
@@ -809,6 +826,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         return self.handle_update_interface()
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        match = re.match(r"^/(?:api/v1/)?interfaces(?:/(\d+))?$",
+                         parsed.path)
+        if not match:
+            return self.send_json(404, {"error": "not found"})
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        if int(self.headers.get("Content-Length") or 0):
+            body = self.read_json_body()
+            if body is None:
+                return
+            if isinstance(body, dict):
+                params.update(body)
+        ifindex = match.group(1) or params.get("ifindex")
+        try:
+            row = delete_interface(ifindex, params)
+        except InterfaceError as exc:
+            return self.send_json(exc.status, {"error": exc.message})
+        return self.send_json(200, {"ok": True, "deleted": row})
 
 
 def main():

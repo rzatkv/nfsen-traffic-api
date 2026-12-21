@@ -21,8 +21,8 @@ sudo bash install.sh
 ```
 
 اسکریپت نصب توکن API را تولید و چاپ می‌کند و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند.
-همچنین کاربر `nfsen_api` را در MySQL می‌سازد (`SELECT, INSERT, UPDATE` روی جدول
-`netflow_meta.interfaces`؛ برای ترافیک و لیست فقط `SELECT` لازم است و دو دسترسی دیگر برای افزودن/ویرایش اینترفیس‌اند)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
+همچنین کاربر `nfsen_api` را در MySQL می‌سازد (`SELECT, INSERT, UPDATE, DELETE` روی جدول
+`netflow_meta.interfaces`؛ برای ترافیک و لیست فقط `SELECT` لازم است و بقیه برای افزودن/ویرایش/حذف اینترفیس‌اند)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
 یک بار با پسورد روت MySQL اجرا کنید.
 
 ## توکن تست
@@ -115,7 +115,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 
 ## مدیریت اینترفیس‌ها (MySQL)
 
-هر سه متد با همان توکن Bearer کار می‌کنند و مستقیم روی جدول
+هر چهار متد با همان توکن Bearer کار می‌کنند و مستقیم روی جدول
 `netflow_meta.interfaces` می‌خوانند/می‌نویسند:
 
 ```bash
@@ -133,16 +133,20 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"interface_name":"Port-channel2.2027","description":"Customer-B"}' \
   http://127.0.0.1:8088/api/v1/interfaces/84
+
+# حذف اینترفیس
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8088/api/v1/interfaces/84
 ```
 
 در ویرایش، برای عوض‌کردن خود ifIndex فیلد `new_ifindex` و برای عوض‌کردن روتر
 فیلد `new_router_name` را بفرستید. ifIndex یا نام تکراری برای همان روتر با
-خطای `409` رد می‌شود و ویرایش رکورد ناموجود `404` می‌دهد.
+خطای `409` رد می‌شود و ویرایش یا حذف رکورد ناموجود `404` می‌دهد.
 
-نصب‌های قدیمی که کاربر `nfsen_api` فقط `SELECT` دارد، برای افزودن/ویرایش یک بار
+نصب‌های قدیمی که کاربر `nfsen_api` فقط `SELECT` دارد، برای افزودن/ویرایش/حذف یک بار
 این دستور را با روت MySQL اجرا کنند (یا `install.sh` را دوباره اجرا کنند):
 
 ```sql
-GRANT SELECT, INSERT, UPDATE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
 FLUSH PRIVILEGES;
 ```

@@ -186,6 +186,17 @@ class InterfaceCrud(unittest.TestCase):
             app.update_interface(999, {"description": "x"})
         self.assertEqual(ctx.exception.status, 404)
 
+    def test_delete(self):
+        row = app.delete_interface(60, {})
+        self.assertTrue(any(q.startswith("DELETE FROM interfaces")
+                            for q in self.queries))
+        self.assertEqual(row["ifname"], "Port-channel2.1351")
+
+    def test_delete_missing_rejected(self):
+        with self.assertRaises(app.InterfaceError) as ctx:
+            app.delete_interface(999, {})
+        self.assertEqual(ctx.exception.status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

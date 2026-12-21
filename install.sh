@@ -46,10 +46,10 @@ fi
 if [ -n "${DB_PASS:-}" ] && command -v mysql >/dev/null; then
   SQL="CREATE USER IF NOT EXISTS 'nfsen_api'@'localhost' IDENTIFIED BY '$DB_PASS';
 ALTER USER 'nfsen_api'@'localhost' IDENTIFIED BY '$DB_PASS';
-GRANT SELECT, INSERT, UPDATE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON netflow_meta.interfaces TO 'nfsen_api'@'localhost';
 FLUSH PRIVILEGES;"
   if mysql -u root -e "$SQL" 2>/dev/null; then
-    echo "MySQL user nfsen_api ready (SELECT, INSERT, UPDATE on netflow_meta.interfaces)."
+    echo "MySQL user nfsen_api ready (SELECT, INSERT, UPDATE, DELETE on netflow_meta.interfaces)."
   else
     echo "Could not create the MySQL user automatically."
     echo "Run this once with your MySQL root password:"
