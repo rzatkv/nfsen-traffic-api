@@ -634,6 +634,13 @@ const demo = (() => {
         { name: 'edge-router-2', files: 6412, newest_age_seconds: 132, disk_percent: 81 },
       ] };
     }
+    if (p === '/api/db-size') {
+      return { retention: { raw_bucket_days: 14, hourly_days: 400, daily: 'forever' },
+        tables: { buckets: { rows: 40320, bytes: 5242880 }, hourly: { rows: 9600, bytes: 1048576 },
+          daily: { rows: 400, bytes: 65536 }, collected_files: { rows: 6720, bytes: 262144 },
+          rollup_verified: { rows: 400, bytes: 65536 } },
+        traffic_tables_bytes: 6684672, oldest_daily: '2025-01-01', verified_days: 400 };
+    }
     if (p === '/api/settings') {
       return { collector_interval_seconds: 180, bucket_retention_days: 14,
         daily_retention: 'forever', gap_threshold_seconds: 600,
@@ -3145,6 +3152,8 @@ async function viewSettings(main, seq) {
   main.innerHTML = loadingHtml('Loading settings…');
   let settings = null, sources = [], settingsErr = null, sourcesErr = null;
   try { settings = await apiGet('/api/settings'); } catch (err) { settingsErr = err; }
+  let dbSize = null;
+  try { dbSize = await apiGet('/api/db-size'); } catch (err) { dbSize = null; }
   try {
     const data = await apiGet('/api/sources');
     sources = asList(data, ['sources', 'rows']);
@@ -3176,6 +3185,19 @@ async function viewSettings(main, seq) {
       : settingRows
         ? '<dl class="detail-list">' + settingRows + '</dl>'
         : '<p class="muted">The server returned no settings.</p>') +
+    '</section>' +
+    '<section class="card card-pad"><h3 style="margin-bottom:6px">Database size &amp; retention</h3>' +
+    '<p class="muted" style="margin:0 0 14px">Consumption totals are never deleted. Raw 3-minute buckets compact into hourly totals (kept 400 days), then daily totals kept forever; monthly and yearly views derive from daily. Pruning happens only after the coarser total is verified byte-exact.</p>' +
+    (dbSize && dbSize.tables
+      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Table</th><th class="num">Rows</th><th class="num">Size</th></tr></thead><tbody>' +
+        Object.entries(dbSize.tables).map(([name, t]) =>
+          '<tr><td><span class="cell-main">' + esc(name) + '</span></td><td class="num">' +
+          esc(fmtInt(t.rows)) + '</td><td class="num">' +
+          esc(t.bytes ? fmtBytes(t.bytes) : '—') + '</td></tr>').join('') +
+        '</tbody></table></div>' +
+        '<p class="muted" style="margin:10px 0 0">Verified days: ' + esc(fmtInt(dbSize.verified_days || 0)) +
+        (dbSize.oldest_daily ? ' · oldest daily total: ' + esc(dbSize.oldest_daily) : '') + '</p>'
+      : '<p class="muted">Database size report unavailable.</p>') +
     '</section>' +
     '<section class="card card-pad"><h3 style="margin-bottom:6px">Capture sources</h3>' +
     '<p class="muted" style="margin:0 0 14px">Exporters writing flow capture files. A newest-file age ' +
@@ -3232,7 +3254,7 @@ function parseRoute() {
   const parts = hash.split('/').filter(Boolean);
   if (!parts.length) return { route: 'dashboards', param: null };
   if (parts[0] === 'dashboard' && parts[1]) return { route: 'dashboard', param: decodeURIComponent(parts[1]) };
-  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'users', 'keys', 'settings', 'health'];
+  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'users', 'keys', 'profile', 'settings', 'health'];
   return { route: known.includes(parts[0]) ? parts[0] : 'dashboards', param: null };
 }
 async function renderRoute(keepData) {
@@ -3258,6 +3280,7 @@ async function renderRoute(keepData) {
     else if (route === 'flows') await viewFlows(main, seq);
     else if (route === 'conversations') await viewConversations(main, seq);
     else if (route === 'alerts') await viewAlerts(main, seq);
+    else if (route === 'profile') await viewProfile(main, seq);
     else if (route === 'settings') await viewSettings(main, seq);
     else if (route === 'health') await viewHealth(main, seq);
   } catch (err) {

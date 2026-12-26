@@ -1,7 +1,7 @@
 """NetFlow Panel server — Python stdlib HTTP, MySQL, AJAX JSON API.
 Light: no framework. Serves static/ + /api/* + FlowDS-compatible
 /api/v1/interfaces and /api/v1/traffic/batch (API-key auth)."""
-import json, os, re, secrets, subprocess, time
+import json, os, re, secrets, subprocess, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
@@ -45,6 +45,43 @@ def interfaces():
         d["in_bytes"] = int(t.get("in_bytes") or 0); d["out_bytes"] = int(t.get("out_bytes") or 0)
         out.append(d)
     return out
+
+def _env_file(path):
+    out={}
+    try:
+        for line in open(path):
+            line=line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k,v=line.split("=",1); out[k.strip()]=v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+def nfsen_api(path):
+    """Call the existing nfsen-traffic-api (127.0.0.1:8088) with its token
+    from /etc/nfsen-traffic-api.env. Returns (status, dict)."""
+    env=_env_file(os.environ.get("NFSEN_API_ENV","/etc/nfsen-traffic-api.env"))
+    token=os.environ.get("NFSEN_API_TOKEN") or env.get("API_TOKEN","")
+    base=os.environ.get("NFSEN_API_URL","http://127.0.0.1:8088")
+    req=urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token})
+    try:
+        with urllib.request.urlopen(req,timeout=10) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try: return e.code, json.loads(e.read() or b"{}")
+        except Exception: return e.code, {"error":"nfsen-traffic-api error"}
+    except Exception as e:
+        return 0, {"error":f"nfsen-traffic-api unreachable: {e}","connected":False}
+
+def import_previous_key():
+    env=_env_file(os.environ.get("NFSEN_API_ENV","/etc/nfsen-traffic-api.env"))
+    token=os.environ.get("NFSEN_API_TOKEN") or env.get("API_TOKEN","")
+    if not token: return
+    if not db.one("SELECT id FROM api_keys WHERE key_hash=?",(sha256(token),)):
+        db.q("INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at) VALUES (?,?,?,?,?)",
+             ("nfsen-traffic-api (previous)",sha256(token),token[:10],"read",now()))
+        if db.sqlite: db.conn.commit()
+
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -102,7 +139,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data))); self.end_headers()
             return self.wfile.write(data)
         if path == "/api/health" or path == "/health":
-            return self.send_json(health(db))
+            h=health(db); st,body=nfsen_api("/health")
+            h["nfsen_api"]={"connected":st==200,"status":st,**(body if isinstance(body,dict) else {})}
+            return self.send_json(h)
         if path == "/api/auth/login" and method == "POST":
             b = self.body()
             u = db.one("SELECT * FROM users WHERE username=? AND active=1", (b.get("username", ""),))
@@ -135,6 +174,24 @@ class H(BaseHTTPRequestHandler):
         u = self.require()
         if not u: return
         if path == "/api/me": return self.send_json(u)
+        if path == "/api/me/password" and method == "POST":
+            b=self.body(); cur=db.one("SELECT password_hash FROM users WHERE id=?",(u["id"],))
+            if not check_password(b.get("current_password",""),cur["password_hash"]):
+                return self.send_json({"error":"current password is incorrect"},400)
+            if len(b.get("new_password",""))<8:
+                return self.send_json({"error":"new password must be at least 8 characters"},400)
+            db.q("UPDATE users SET password_hash=? WHERE id=?",
+                 (hash_password(b["new_password"]),u["id"]))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"ok":True})
+        if path.startswith("/api/nfsen/"):
+            sub=path[len("/api/nfsen"):]
+            if sub not in ("/health","/api/v1/interfaces","/api/v1/traffic/batch"):
+                sub={"/interfaces":"/api/v1/interfaces","/traffic":"/api/v1/traffic/batch"}.get(sub,sub)
+            qs=("?"+p.query) if p.query else ""
+            st,body=nfsen_api(sub+qs)
+            return self.send_json(body if isinstance(body,dict) else {"data":body},
+                                  st if st else 502)
         if path == "/api/interfaces": return self.send_json({"interfaces": interfaces()})
         if path == "/api/alerts":
             return self.send_json({"alerts": db.all(
@@ -335,20 +392,25 @@ class H(BaseHTTPRequestHandler):
     def crud_keys(self, method, path):
         parts = path.split("/")
         if method == "GET":
-            return self.send_json({"keys": db.all(
-                "SELECT id,name,prefix,scopes,active,created_at,last_used_at FROM api_keys ORDER BY id")})
+            import_previous_key()
+            rows=db.all("SELECT id,name,prefix,scopes,active,created_at,last_used_at FROM api_keys ORDER BY id")
+            for r in rows:
+                r["enabled"]=bool(r["active"]); r["role"]="admin" if "admin" in (r["scopes"] or "") else "viewer"
+                r["expires_at"]=None
+            return self.send_json({"keys": rows})
         b = self.body()
         if method == "POST":
             key = "nf_" + secrets.token_urlsafe(32)
             cur = db.q("""INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at)
                           VALUES (?,?,?,?,?)""",
-                       (b.get("name", "key"), sha256(key), key[:10], b.get("scopes", "read"), now()))
+                       (b.get("name", "key"), sha256(key), key[:10], b.get("scopes") or ("read admin" if b.get("role")=="admin" else "read"), now()))
             if db.sqlite: db.conn.commit()
             return self.send_json({"id": cur.lastrowid, "key": key}, 201)  # shown once
         kid = int(parts[3])
         if method == "PUT":
             db.q("UPDATE api_keys SET name=?,scopes=?,active=? WHERE id=?",
-                 (b.get("name", "key"), b.get("scopes", "read"), int(b.get("active", 1)), kid))
+                 (b.get("name", "key"), b.get("scopes") or ("read admin" if b.get("role")=="admin" else "read"),
+                  int(b.get("active", b.get("enabled", 1))), kid))
         elif method == "DELETE":
             db.q("DELETE FROM api_keys WHERE id=?", (kid,))
         if db.sqlite: db.conn.commit()
