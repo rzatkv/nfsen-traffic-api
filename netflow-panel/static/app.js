@@ -788,7 +788,7 @@ async function fetchSeries(iface) {
     ts: parseTs(p.ts != null ? p.ts : p.time),
     in_bytes: num(p.in_bytes), out_bytes: num(p.out_bytes),
     in_packets: num(p.in_packets), out_packets: num(p.out_packets),
-    flows: num(p.flows),
+    flows: num(p.flows), in_bps: p.in_bps!=null?num(p.in_bps):null, out_bps: p.out_bps!=null?num(p.out_bps):null,
   })).filter((p) => !Number.isNaN(p.ts)).sort((a, b) => a.ts - b.ts);
   return { points, step, from, to };
 }
@@ -1289,8 +1289,18 @@ async function renderPanelBody(panel, bodyEl) {
       return;
     }
     const stepSec = pointStepSeconds(points, step);
-    const inRate = points.map((p) => ({ ts: p.ts, v: (p.in_bytes * 8) / stepSec }));
-    const outRate = points.map((p) => ({ ts: p.ts, v: (p.out_bytes * 8) / stepSec }));
+    const inRate = points.map((p) => ({ ts: p.ts, v: p.in_bps != null ? p.in_bps : (p.in_bytes * 8) / stepSec }));
+    const outRate = points.map((p) => ({ ts: p.ts, v: p.out_bps != null ? p.out_bps : (p.out_bytes * 8) / stepSec }));
+    let liveIn = inRate[inRate.length - 1].v, liveOut = outRate[outRate.length - 1].v;
+    if (panel.type === 'stat' || panel.type === 'gauge') {
+      try {
+        const to = Date.now(), from = to - 15 * 60e3;
+        const qs = new URLSearchParams({ interface: iface, from: new Date(from).toISOString(), to: new Date(to).toISOString(), step: '180' });
+        const d = await apiGet('/api/series?' + qs.toString());
+        const lp = asList(d, ['points']).filter((x) => num(x.in_bytes) + num(x.out_bytes) > 0).pop();
+        if (lp) { liveIn = lp.in_bps != null ? num(lp.in_bps) : num(lp.in_bytes) * 8 / 180; liveOut = lp.out_bps != null ? num(lp.out_bps) : num(lp.out_bytes) * 8 / 180; }
+      } catch (e) { /* keep range rate */ }
+    }
 
     if (panel.type === 'timeseries') {
       const series = [
@@ -1301,8 +1311,8 @@ async function renderPanelBody(panel, bodyEl) {
       const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to });
       wireLegend(bodyEl, inst);
     } else if (panel.type === 'stat') {
-      const lastIn = inRate[inRate.length - 1].v;
-      const lastOut = outRate[outRate.length - 1].v;
+      const lastIn = liveIn;
+      const lastOut = liveOut;
       const totalIn = points.reduce((s, p) => s + p.in_bytes, 0);
       const totalOut = points.reduce((s, p) => s + p.out_bytes, 0);
       const peak = Math.max(...inRate.map((d) => d.v), ...outRate.map((d) => d.v));
@@ -1318,8 +1328,8 @@ async function renderPanelBody(panel, bodyEl) {
       requestAnimationFrame(() => { if (spark.isConnected) drawSparkline(spark, combined, colors.in); });
     } else if (panel.type === 'gauge') {
       const speed = ifaceSpeedBps(findInterface(iface));
-      const lastIn = inRate[inRate.length - 1].v;
-      const lastOut = outRate[outRate.length - 1].v;
+      const lastIn = liveIn;
+      const lastOut = liveOut;
       const peakDir = Math.max(lastIn, lastOut);
       const denom = speed || Math.max(...inRate.map((d) => d.v), ...outRate.map((d) => d.v), 1);
       const pct = (peakDir / denom) * 100;

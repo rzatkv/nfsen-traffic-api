@@ -34,6 +34,16 @@ def interfaces():
                 "interface_name": r["ifname"], "description": r["description"] or ""}
     except Exception:
         pass
+    try:
+        st, body = nfsen_api("/api/v1/interfaces")
+        for r in (body.get("interfaces") or []) if isinstance(body, dict) else []:
+            idx = int(r.get("ifindex") or 0)
+            name = r.get("interface_name") or r.get("ifname") or r.get("name") or ""
+            if idx and name:
+                merged[idx] = {"router_name": r.get("router_name") or "Cisco7606", "ifindex": idx,
+                    "interface_name": name, "description": r.get("description") or ""}
+    except Exception:
+        pass
     for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
         merged.setdefault(int(r["ifindex"]), {"router_name": "Cisco7606", "ifindex": int(r["ifindex"]),
             "interface_name": f"if{r['ifindex']}", "description": ""})
@@ -225,7 +235,12 @@ class H(BaseHTTPRequestHandler):
             args = [step, step, frm, to]
             if ifx: sql += " AND ifindex=?"; args.append(int(ifx))
             sql += " GROUP BY ts ORDER BY ts"
-            pts=db.all(sql,args); last=db.one("SELECT MAX(bucket_ts) m FROM buckets"); return self.send_json({"points":pts,"server_time":now(),"last_bucket_ts":last["m"] if last else None})
+            pts=db.all(sql,args)
+            for pt in pts:
+                pt["bucket_seconds"]=step
+                pt["in_bps"]=(int(pt["in_bytes"] or 0)*8)/step
+                pt["out_bps"]=(int(pt["out_bytes"] or 0)*8)/step
+            last=db.one("SELECT MAX(bucket_ts) m FROM buckets"); return self.send_json({"points":pts,"step":step,"server_time":now(),"last_bucket_ts":last["m"] if last else None})
         if path == "/api/daily":
             rows = db.all("""SELECT day date,ifindex,in_bytes,out_bytes,
                              in_bytes+out_bytes total_bytes,flows FROM daily
