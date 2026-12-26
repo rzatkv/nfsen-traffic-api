@@ -71,3 +71,28 @@ class T3(unittest.TestCase):
         self.assertEqual(d["bucket_ts"], 4102444800)
         self.assertEqual(d["download_bps"], 270000000*8/180)
         self.assertEqual(d["upload_bps"], 270000000*8/180)
+
+class T4(unittest.TestCase):
+    def test_health_fields_filled(self):
+        import app.collector as c
+        db = DB(); db.init()
+        db.q("INSERT INTO buckets VALUES (?,?,?,?,?,?,?)",
+             (4102531200, 58, 1000, 2000, 36000, 0, 18000))
+        db.q("INSERT INTO daily VALUES (?,?,?,?,?,?,?)",
+             ("2100-01-01", 58, 1000, 2000, 36000, 0, 18000))
+        if db.sqlite: db.conn.commit()
+        old = c.NFLOW_DIR; c.NFLOW_DIR = "/tmp"
+        try:
+            open("/tmp/nfcapd.current.1", "w").write("x")
+            h = health(db)
+        finally:
+            c.NFLOW_DIR = old; os.remove("/tmp/nfcapd.current.1")
+        self.assertIn(h["status"], ("running", "down"))
+        self.assertIsNotNone(h["last_flow_at"])
+        self.assertEqual(h["flows_per_sec"], 100.0)
+        self.assertEqual(h["packets_per_sec"], 200.0)
+        self.assertTrue(h["database"].startswith("ok"))
+        self.assertGreaterEqual(h["interfaces"], 1)
+        self.assertIn("dropped_flows", h)
+        self.assertIn("uptime_seconds", h)
+        self.assertTrue(h["version"])

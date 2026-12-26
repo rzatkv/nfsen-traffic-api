@@ -114,9 +114,47 @@ def collect_file(db, path, runner=None):
     if db.sqlite: db.conn.commit()
     return "done"
 
+def _nfcapd_proc():
+    """(pid, uptime_seconds) of the running nfcapd, from /proc."""
+    try:
+        boot = next(int(l.split()[1]) for l in open("/proc/stat")
+                    if l.startswith("btime "))
+        hz = os.sysconf("SC_CLK_TCK")
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                if open(f"/proc/{pid}/comm").read().strip() != "nfcapd":
+                    continue
+                stat = open(f"/proc/{pid}/stat").read()
+                start_ticks = int(stat.rsplit(") ", 1)[1].split()[19])
+                return int(pid), max(0, int(time.time() - boot - start_ticks / hz))
+            except (OSError, ValueError, IndexError):
+                continue
+    except (OSError, StopIteration, ValueError):
+        pass
+    return None, None
+
+def _udp_drops(port=9996):
+    """Kernel UDP receive drops for the nfcapd socket (/proc/net/udp)."""
+    try:
+        for line in open("/proc/net/udp").readlines()[1:]:
+            p = line.split()
+            if int(p[1].split(":")[1], 16) == port:
+                return int(p[-1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
 def health(db=None):
     files = find_files()
-    newest = max((os.path.getmtime(f) for f in files), default=None)
+    # The file nfcapd is writing right now is the true "last flow";
+    # completed nfcapd.YYYYMMDDHHMM files lag by one rotation.
+    current = []
+    for dirpath, _, names in os.walk(NFLOW_DIR):
+        current += [os.path.join(dirpath, n) for n in names
+                    if n.startswith("nfcapd.current")]
+    newest = max((os.path.getmtime(f) for f in files + current), default=None)
     age = int(time.time() - newest) if newest else None
     try:
         du = shutil.disk_usage(NFLOW_DIR if os.path.isdir(NFLOW_DIR) else "/")
@@ -124,9 +162,38 @@ def health(db=None):
     except OSError:
         disk_pct = None
     gap = age is None or age > 600
-    return {"ok": not gap and (disk_pct or 0) < 90, "gap": gap,
-            "newest_file_age_seconds": age, "disk_percent": disk_pct,
-            "disk_warning": (disk_pct or 0) >= 80, "files": len(files)}
+    pid, uptime = _nfcapd_proc()
+    running = pid is not None or not gap
+    h = {"ok": not gap and (disk_pct or 0) < 90, "gap": gap,
+         "status": "running" if running else "down",
+         "collector": "running" if running else "down",
+         "nfcapd_pid": pid, "uptime_seconds": uptime,
+         "last_flow_at": int(newest) if newest else None,
+         "gap_seconds": age, "dropped_flows": _udp_drops(),
+         "newest_file_age_seconds": age, "disk_percent": disk_pct,
+         "disk_warning": (disk_pct or 0) >= 80, "files": len(files)}
+    try:
+        h["version"] = open(os.path.join(os.path.dirname(__file__),
+                                         "..", "VERSION")).read().strip()
+    except OSError:
+        pass
+    if db is not None:
+        try:
+            last = db.one("SELECT MAX(bucket_ts) m FROM buckets")
+            if last and last["m"]:
+                r = db.one("""SELECT SUM(flows) fl, SUM(in_packets) pk
+                              FROM buckets WHERE bucket_ts=?""", (last["m"],))
+                # flows/packets are counted once per flow (input side).
+                h["flows_per_sec"] = round(int(r["fl"] or 0) / BUCKET, 1)
+                h["packets_per_sec"] = round(int(r["pk"] or 0) / BUCKET, 1)
+                h["last_bucket_ts"] = int(last["m"])
+            h["interfaces"] = db.one(
+                "SELECT COUNT(DISTINCT ifindex) c FROM daily")["c"]
+            h["database"] = "ok (" + ("SQLite" if db.sqlite else "MySQL") + ")"
+            h["storage_bytes"] = db_size_report(db)["traffic_tables_bytes"]
+        except Exception:
+            h["database"] = "error"
+    return h
 
 RAW_RETENTION_DAYS = 14      # 3-minute buckets
 HOURLY_RETENTION_DAYS = 400  # hourly aggregates (~13 months)
