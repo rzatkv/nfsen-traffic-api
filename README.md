@@ -20,14 +20,14 @@ cd nfsen-traffic-api
 sudo bash install.sh
 ```
 
-اسکریپت نصب توکن API را تولید و چاپ می‌کند و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند.
+اسکریپت نصب توکن API را تولید و در `/etc/nfsen-traffic-api.env` ذخیره می‌کند؛ توکن و رمز دیتابیس هیچ‌وقت در خروجی نصب چاپ نمی‌شوند.
 همچنین کاربر `nfsen_api` را در MySQL می‌سازد (`SELECT, INSERT, UPDATE, DELETE` روی جدول
-`netflow_meta.interfaces`؛ برای ترافیک و لیست فقط `SELECT` لازم است و بقیه برای افزودن/ویرایش/حذف اینترفیس‌اند)؛ اگر ساخت خودکارش نشد، دستور SQL لازم را چاپ می‌کند تا
-یک بار با پسورد روت MySQL اجرا کنید.
+`netflow_meta.interfaces`؛ برای ترافیک و لیست فقط `SELECT` لازم است و بقیه برای افزودن/ویرایش/حذف اینترفیس‌اند)؛ اگر ساخت خودکارش نشد، دستور دستی لازم را چاپ می‌کند تا
+یک بار با پسورد روت MySQL اجرا کنید؛ رمز دیتابیس در آن دستور از فایل env روی خود سرور خوانده می‌شود و چاپ نمی‌شود.
 
 ## توکن تست
 
-توکن همان مقداری است که اسکریپت نصب چاپ می‌کند. هر وقت خواستید ببینیدش:
+توکن در فایل env ذخیره شده است. هر وقت خواستید ببینیدش:
 
 ```bash
 sudo grep API_TOKEN /etc/nfsen-traffic-api.env
@@ -88,6 +88,7 @@ curl -H "Authorization: Bearer <TOKEN>" \
 | `MYSQL_USER` | `nfsen_api` |
 | `MYSQL_PASSWORD` | پسورد کاربر MySQL |
 | `MYSQL_DB` | `netflow_meta` |
+| `NFCAPD_PID` | `/data/nfsen-ng/nfcapd.pid` |
 
 ## نکته
 
@@ -163,3 +164,55 @@ FLUSH PRIVILEGES;
 `nfsen-ng` را ری‌استارت می‌کند. پاسخ متدهای نوشتن فیلد
 `nfsen_reload_requested` دارد. ری‌استارت فقط پنل/ایمپورتر nfsen-ng است و
 جمع‌آوری nfcapd قطع نمی‌شود.
+
+## جلوگیری از گپ جمع‌آوری (پرشدن دیسک / گیرکردن nfcapd)
+
+بعد از حادثه‌ی ۲ دی ۱۴۰۵ (پرشدن دیسک، گیرکردن nfcapd و از دست رفتن سه روز
+ترافیک بدون هیچ هشداری)، اسکریپت نصب این‌ها را هم می‌گذارد:
+
+- **`GET /health`** (بدون توکن): علاوه بر `ok` قبلی، درصد و فضای خالی دیسک
+  مسیر `NFLOW_DIR`، نام و سن جدیدترین فایل تمام‌شده‌ی `nfcapd`، زنده‌بودن
+  پروسس nfcapd و `gap` را برمی‌گرداند. اگر بیش از ۱۰ دقیقه فایل تمام‌شده‌ی
+  تازه‌ای نیامده باشد `gap: true` و `ok: false` است؛ دیسک بالای ۸۰٪
+  `disk.warning` و بالای ۹۰٪ `disk.critical` (و `ok: false`) می‌شود.
+  وضعیت HTTP برای سازگاری همیشه ۲۰۰ می‌ماند؛ مانیتورینگ باید روی
+  `ok: false` یا `gap: true` هشدار بدهد.
+- **`/usr/local/bin/nfsen-disk-guard.sh`** با کرون هر ۱۰ دقیقه: فایل‌های
+  nfcapd قدیمی‌تر از ۳ روز را پاک می‌کند و تا وقتی دیسک بالای ۸۰٪ است،
+  قدیمی‌ترین پوشه‌های روز را حذف می‌کند (پوشه‌ی امروز هیچ‌وقت حذف نمی‌شود).
+  لاگ: `/var/log/nfsen-disk-guard.log`.
+- **`/usr/local/bin/nfsen-nfcapd-watchdog.sh`** با کرون هر ۵ دقیقه: اگر
+  پروسس nfcapd مرده باشد یا ۱۰ دقیقه فایل تازه‌ای نیامده باشد، پروسس
+  گیرکرده را می‌کشد، `nfcapd.current.*` را پاک و nfcapd را با همان
+  آرگومان‌های زنده‌ی سرور دوباره اجرا می‌کند. برای جلوگیری از حلقه‌ی
+  ری‌استارت، حداکثر هر ۱۰ دقیقه یک بار ری‌استارت می‌کند.
+  لاگ: `/var/log/nfsen-watchdog.log`.
+
+عمداً برای خود nfcapd واحد systemd ساخته نمی‌شود: روی این سرور nfcapd دستی /
+توسط nfsen-ng اجرا می‌شود و یک ناظر دوم با آن درگیر می‌شود (بایند دوباره روی
+UDP 9996 و مسابقه‌ی pidfile). واچ‌داگ فقط وقتی جمع‌آوری واقعاً خراب است
+دخالت می‌کند.
+
+بررسی بعد از نصب:
+
+```bash
+curl -s http://127.0.0.1:8088/health
+sudo crontab -l
+sudo tail /var/log/nfsen-watchdog.log /var/log/nfsen-disk-guard.log
+```
+
+### Gap prevention (English summary)
+
+After the 2026-12-23 disk-full outage (nfcapd stuck, three days of flows
+lost silently), `install.sh` also installs: an extended `GET /health`
+(disk usage of the `NFLOW_DIR` filesystem, newest finished nfcapd file
+and its age, nfcapd process state, `gap: true` when no finished file
+appeared for over 10 minutes, disk warning ≥80% / critical ≥90%,
+`ok: false` on gap/critical/dead nfcapd; HTTP status stays 200 for
+backward compatibility), a disk guard cron (`*/10`: delete nfcapd files
+older than 3 days, then oldest day folders — never today's — while the
+disk is over 80%), and an nfcapd watchdog cron (`*/5`: restart a dead or
+stalled nfcapd with the live arguments, at most once per 10 minutes).
+No systemd unit is created for nfcapd itself, because it is started
+manually / by nfsen-ng and a second supervisor would fight it over
+UDP 9996 and the pidfile.

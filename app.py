@@ -33,6 +33,16 @@ Configuration (environment variables):
   MYSQL_PASSWORD   password of MYSQL_USER (SELECT for traffic/list;
                    INSERT, UPDATE, DELETE also needed for interface create/edit)
   MYSQL_DB         default netflow_meta
+  NFCAPD_PID       default /data/nfsen-ng/nfcapd.pid (for /health)
+
+GET /health (no token) reports collector health on top of the legacy
+{"ok": ...} field: disk usage of the NFLOW_DIR filesystem, age of the
+newest finished nfcapd file, whether the nfcapd process is running,
+gap=true when no finished file appeared for over 600 seconds (the
+2026-12-23 disk-full outage silently lost three days of flows), and
+disk warning/critical at 80% / 90%. ok=false on gap, critical disk,
+or a dead nfcapd. The HTTP status stays 200 for backward compatibility;
+monitors should alert on ok=false / gap=true.
 """
 
 import csv
@@ -41,9 +51,11 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import sys
 from datetime import datetime, timedelta
@@ -70,6 +82,12 @@ CACHE_DB = os.environ.get(
 # regenerates /etc/nfsen-ng-interfaces.env and restarts nfsen-ng.
 RELOAD_TRIGGER = os.environ.get(
     "RELOAD_TRIGGER", "/var/lib/nfsen-traffic-api/reload-interfaces")
+NFCAPD_PID = os.environ.get("NFCAPD_PID", "/data/nfsen-ng/nfcapd.pid")
+# A finished nfcapd bucket appears every 5 minutes; 10 minutes without
+# one means collection has a gap (disk full, nfcapd stuck/dead, ...).
+GAP_THRESHOLD_SECONDS = 600
+DISK_WARNING_PERCENT = 80
+DISK_CRITICAL_PERCENT = 90
 
 
 # ---------------------------------------------------------------- dates
@@ -679,6 +697,189 @@ def traffic(interface, start, end):
     return result
 
 
+# ---------------------------------------------------------------- health
+#
+# Gap prevention after the 2026-12-23 disk-full outage: /health must
+# show, at a glance, whether flows are still being collected. The scan
+# is cheap even with hundreds of GB on disk: date folders are visited
+# newest-first and the search stops at the first day that contains a
+# finished nfcapd file, so only a few directory listings are read.
+
+_STAMPED_RE = re.compile(r"nfcapd\.(\d{12})$")
+_CURRENT_RE = re.compile(r"nfcapd\.current\..+")
+
+
+def _scan_flow_dir(path):
+    """(newest stamped, newest current) in one directory.
+
+    Each is (name, mtime) or None. nfcapd.current.* is the bucket
+    still being written, so it never counts as a finished file.
+    """
+    stamped = current = None
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return None, None
+    for entry in entries:
+        is_stamped = bool(_STAMPED_RE.fullmatch(entry.name))
+        is_current = bool(_CURRENT_RE.fullmatch(entry.name))
+        if not (is_stamped or is_current):
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if is_stamped and (stamped is None or mtime > stamped[1]):
+            stamped = (entry.name, mtime)
+        if is_current and (current is None or mtime > current[1]):
+            current = (entry.name, mtime)
+    return stamped, current
+
+
+def _subdirs_desc(path, pattern):
+    try:
+        names = [e.name for e in os.scandir(path)
+                 if e.is_dir() and re.fullmatch(pattern, e.name)]
+    except OSError:
+        return []
+    return sorted(names, reverse=True)
+
+
+def newest_nfcapd_files(nflow_dir=None):
+    """Newest finished nfcapd file and current file under NFLOW_DIR.
+
+    Handles both flat storage and YYYY/MM/DD date folders. Returns
+    {"newest": (name, mtime) | None, "current": (name, mtime) | None}.
+    """
+    root = nflow_dir or NFLOW_DIR
+    newest, current = _scan_flow_dir(root)
+    if newest is not None:
+        return {"newest": newest, "current": current}
+    for year in _subdirs_desc(root, r"\d{4}"):
+        year_dir = os.path.join(root, year)
+        for month in _subdirs_desc(year_dir, r"\d{2}"):
+            month_dir = os.path.join(year_dir, month)
+            for day in _subdirs_desc(month_dir, r"\d{2}"):
+                stamped, cur = _scan_flow_dir(
+                    os.path.join(month_dir, day))
+                if cur and (current is None or cur[1] > current[1]):
+                    current = cur
+                if stamped is not None:
+                    # Newest day with a finished file: done. Any
+                    # nfcapd.current.* lives in today/yesterday, which
+                    # were visited before reaching this folder.
+                    return {"newest": stamped, "current": current}
+    return {"newest": None, "current": current}
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _is_nfcapd_pid(pid):
+    """Guard against pid reuse: /proc/<pid>/comm must say nfcapd."""
+    try:
+        with open("/proc/%d/comm" % pid, "r", encoding="utf-8") as fh:
+            return fh.read().strip() == "nfcapd"
+    except OSError:
+        return True  # no /proc to check with; alive is enough
+
+
+def _pgrep_nfcapd():
+    try:
+        proc = subprocess.run(["pgrep", "-x", "nfcapd"],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def nfcapd_running(pidfile=None):
+    """(running, pid) from the pidfile, falling back to pgrep -x."""
+    path = pidfile or NFCAPD_PID
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip().split()[0])
+    except (OSError, ValueError, IndexError):
+        pid = None
+    if pid and _pid_alive(pid) and _is_nfcapd_pid(pid):
+        return True, pid
+    pid = _pgrep_nfcapd()
+    if pid and _pid_alive(pid):
+        return True, pid
+    return False, None
+
+
+def disk_usage(path):
+    """shutil.disk_usage of the filesystem holding path (or its parent)."""
+    probe = path
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return shutil.disk_usage(probe or "/")
+
+
+def health_status(now=None):
+    """Full /health payload; ok=false on gap / critical disk / dead nfcapd."""
+    now = time.time() if now is None else now
+    files = newest_nfcapd_files()
+    newest, current = files["newest"], files["current"]
+    newest_age = (max(0, int(now - newest[1]))
+                  if newest is not None else None)
+    gap = newest is None or newest_age > GAP_THRESHOLD_SECONDS
+    running, pid = nfcapd_running()
+    disk = {"path": NFLOW_DIR}
+    try:
+        usage = disk_usage(NFLOW_DIR)
+        # df-style percent: used / (used + free), so reserved blocks
+        # count the same way `df` and the disk-guard cron see them.
+        denom = usage.used + usage.free
+        used_percent = round(100.0 * usage.used / denom, 2) if denom else 0.0
+        disk.update({
+            "total_bytes": usage.total,
+            "used_bytes": usage.used,
+            "free_bytes": usage.free,
+            "used_percent": used_percent,
+            "warning": used_percent >= DISK_WARNING_PERCENT,
+            "critical": used_percent >= DISK_CRITICAL_PERCENT,
+        })
+    except OSError as exc:
+        disk.update({"error": str(exc), "warning": False,
+                     "critical": True})
+    ok = not gap and not disk["critical"] and running
+    return {
+        "ok": ok,
+        "gap": gap,
+        "gap_threshold_seconds": GAP_THRESHOLD_SECONDS,
+        "disk": disk,
+        "nfcapd": {
+            "running": running,
+            "pid": pid,
+            "newest_file": newest[0] if newest else None,
+            "newest_file_age_seconds": newest_age,
+            "current_file": current[0] if current else None,
+            "current_file_age_seconds": (
+                max(0, int(now - current[1])) if current else None),
+        },
+    }
+
+
 # ------------------------------------------------------------------ http
 
 class Handler(BaseHTTPRequestHandler):
@@ -762,7 +963,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/health":
-            return self.send_json(200, {"ok": True})
+            # Status stays 200 for backward compatibility; the ok /
+            # gap / disk.critical fields carry the verdict.
+            return self.send_json(200, health_status())
         if parsed.path in ("/api/v1/traffic", "/traffic"):
             params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             return self.handle_traffic(params)

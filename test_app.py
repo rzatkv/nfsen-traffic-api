@@ -211,5 +211,139 @@ class InterfaceCrud(unittest.TestCase):
                 app.RELOAD_TRIGGER = old
 
 
+class Health(unittest.TestCase):
+    """Gap/disk logic of /health with temp dirs and monkeypatching."""
+
+    NOW = 1_800_000_000  # fixed epoch; file mtimes are set relative
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.old = (app.NFLOW_DIR, app.NFCAPD_PID, app.disk_usage,
+                    app._pgrep_nfcapd, app._is_nfcapd_pid)
+        app.NFLOW_DIR = self.root
+        app.NFCAPD_PID = os.path.join(self.root, "nfcapd.pid")
+        app._pgrep_nfcapd = lambda: None
+        app._is_nfcapd_pid = lambda pid: True
+        self.set_disk(used=50, free=50)
+        self.set_running(True)
+
+    def tearDown(self):
+        (app.NFLOW_DIR, app.NFCAPD_PID, app.disk_usage,
+         app._pgrep_nfcapd, app._is_nfcapd_pid) = self.old
+
+    def set_disk(self, used, free):
+        total = used + free
+        app.disk_usage = lambda path: app.shutil._ntuple_diskusage(
+            total, used, free)
+
+    def set_running(self, running):
+        if running:
+            with open(app.NFCAPD_PID, "w") as fh:
+                fh.write("%d\n" % os.getpid())
+        elif os.path.exists(app.NFCAPD_PID):
+            os.unlink(app.NFCAPD_PID)
+
+    def make_file(self, relpath, age_seconds):
+        path = os.path.join(self.root, relpath)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        stamp = self.NOW - age_seconds
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def health(self):
+        return app.health_status(now=self.NOW)
+
+    def test_fresh_file_ok(self):
+        self.make_file("2026/12/26/nfcapd.202612261100", 120)
+        result = self.health()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["gap"])
+        self.assertEqual(result["nfcapd"]["newest_file"],
+                         "nfcapd.202612261100")
+        self.assertEqual(result["nfcapd"]["newest_file_age_seconds"], 120)
+        self.assertTrue(result["nfcapd"]["running"])
+        self.assertEqual(result["disk"]["used_percent"], 50.0)
+        self.assertFalse(result["disk"]["warning"])
+        self.assertFalse(result["disk"]["critical"])
+
+    def test_old_file_is_gap(self):
+        self.make_file("2026/12/23/nfcapd.202612230127", 3600)
+        result = self.health()
+        self.assertTrue(result["gap"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["nfcapd"]["newest_file_age_seconds"], 3600)
+
+    def test_no_files_is_gap(self):
+        result = self.health()
+        self.assertTrue(result["gap"])
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["nfcapd"]["newest_file"])
+        self.assertIsNone(result["nfcapd"]["newest_file_age_seconds"])
+
+    def test_current_file_does_not_hide_gap(self):
+        # Bucket still being written is fresh, but no finished file
+        # for an hour: that is exactly a stuck collector.
+        self.make_file("2026/12/26/nfcapd.202612261000", 3600)
+        self.make_file("2026/12/26/nfcapd.current.12345", 10)
+        result = self.health()
+        self.assertTrue(result["gap"])
+        self.assertEqual(result["nfcapd"]["current_file"],
+                         "nfcapd.current.12345")
+        self.assertEqual(result["nfcapd"]["current_file_age_seconds"], 10)
+
+    def test_newest_day_wins_and_empty_today_skipped(self):
+        self.make_file("2026/12/24/nfcapd.202612242359", 90000)
+        os.makedirs(os.path.join(self.root, "2026/12/26"))
+        self.make_file("2026/12/25/nfcapd.202612252355", 300)
+        result = self.health()
+        self.assertEqual(result["nfcapd"]["newest_file"],
+                         "nfcapd.202612252355")
+        self.assertFalse(result["gap"])
+
+    def test_flat_storage(self):
+        self.make_file("nfcapd.202612261100", 60)
+        result = self.health()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["nfcapd"]["newest_file"],
+                         "nfcapd.202612261100")
+
+    def test_disk_warning_not_critical(self):
+        self.make_file("nfcapd.202612261100", 60)
+        self.set_disk(used=85, free=15)
+        result = self.health()
+        self.assertTrue(result["disk"]["warning"])
+        self.assertFalse(result["disk"]["critical"])
+        self.assertTrue(result["ok"])
+
+    def test_disk_critical_not_ok(self):
+        self.make_file("nfcapd.202612261100", 60)
+        self.set_disk(used=95, free=5)
+        result = self.health()
+        self.assertTrue(result["disk"]["critical"])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["gap"])
+
+    def test_dead_nfcapd_not_ok(self):
+        self.make_file("nfcapd.202612261100", 60)
+        self.set_running(False)
+        result = self.health()
+        self.assertFalse(result["nfcapd"]["running"])
+        self.assertIsNone(result["nfcapd"]["pid"])
+        self.assertFalse(result["ok"])
+
+    def test_stale_pidfile_falls_back_to_pgrep(self):
+        self.make_file("nfcapd.202612261100", 60)
+        with open(app.NFCAPD_PID, "w") as fh:
+            fh.write("99999999\n")  # dead pid
+        app._pgrep_nfcapd = lambda: os.getpid()
+        result = self.health()
+        self.assertTrue(result["nfcapd"]["running"])
+        self.assertEqual(result["nfcapd"]["pid"], os.getpid())
+        self.assertTrue(result["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
