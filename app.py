@@ -583,7 +583,7 @@ def _parse_multi(csv_text, ifindexes, start=None, end=None):
 def _run_bucket(path, ifindexes, aggregated=True):
     cmd = [NFDUMP_BIN, "-r", path]
     if aggregated:
-        cmd += ["-A", "in,out"]
+        cmd += ["-A", "inif,outif"]
     cmd += ["-o", "csv", _filter_for(ifindexes)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:

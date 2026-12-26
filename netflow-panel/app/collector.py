@@ -66,8 +66,13 @@ def collect_file(db, path, runner=None):
         return "skip"
     ts = file_bucket_ts(name)
     if runner is None:
-        r = subprocess.run([NFDUMP, "-r", path, "-A", "in,out", "-o", "csv", "-q"],
+        # Aggregation tags are inif/outif (in/out are only CSV column
+        # names; "-A in,out" fails: Unknown aggregation field 'in').
+        r = subprocess.run([NFDUMP, "-r", path, "-A", "inif,outif", "-o", "csv", "-q"],
                            capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:  # very old nfdump: fall back to raw rows
+            r = subprocess.run([NFDUMP, "-r", path, "-o", "csv", "-q"],
+                               capture_output=True, text=True, timeout=600)
         if r.returncode != 0:
             raise RuntimeError(f"nfdump failed for {name}: {r.stderr[:300]}")
         text = r.stdout
