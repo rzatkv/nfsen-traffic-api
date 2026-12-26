@@ -71,6 +71,11 @@ class T3(unittest.TestCase):
         self.assertEqual(d["bucket_ts"], 4102444800)
         self.assertEqual(d["download_bps"], 270000000*8/180)
         self.assertEqual(d["upload_bps"], 270000000*8/180)
+        # Same flows in+out: throughput is ONE side (nfsen-ng total),
+        # combined counts both sides. Never download==upload as totals.
+        self.assertEqual(d["throughput_bps"], 270000000*8/180)
+        self.assertEqual(d["ingress_bps"], d["egress_bps"])
+        self.assertEqual(d["combined_bps"], 2*270000000*8/180)
 
 class T4(unittest.TestCase):
     def test_health_fields_filled(self):

@@ -1034,13 +1034,13 @@ function drawSparkline(canvas, data, color) {
   data.forEach((d, i) => { i ? ctx.lineTo(x(i), y(d.v)) : ctx.moveTo(x(i), y(d.v)); });
   ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.lineJoin = 'round'; ctx.stroke();
 }
-function drawGauge(canvas, pct) {
+function drawGauge(canvas, pct, neutral) {
   const { ctx, w, h } = setupCanvas(canvas);
   const cx = w / 2, cy = h * 0.72;
   const r = Math.min(w / 2 - 14, h * 0.66);
   const start = Math.PI * 0.85, end = Math.PI * 2.15;
   const clamped = Math.max(0, Math.min(100, pct));
-  const color = clamped >= 90 ? cssVar('--red') : clamped >= 70 ? (cssVar('--yellow')) : cssVar('--green');
+  const color = neutral ? (cssVar('--blue') || '#5794f2') : clamped >= 90 ? cssVar('--red') : clamped >= 70 ? (cssVar('--yellow')) : cssVar('--green');
   ctx.clearRect(0, 0, w, h);
   ctx.lineCap = 'round';
   ctx.beginPath(); ctx.arc(cx, cy, r, start, end);
@@ -1353,12 +1353,18 @@ async function renderPanelBody(panel, bodyEl) {
       const peakDir = Math.max(lastIn, lastOut);
       const denom = speed || Math.max(...inRate.map((d) => d.v), ...outRate.map((d) => d.v), 1);
       const pct = (peakDir / denom) * 100;
+      // No known link speed -> this is NOT utilisation. Showing
+      // current/peak-in-range as a red % was meaningless (always
+      // near 100%). Show the speed itself, gauge scaled to the
+      // range peak, neutral colour, clearly labelled.
       bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Utilisation gauge"></canvas>' +
-        '<div class="gauge-value">' + esc(pct.toFixed(1)) + '%</div>' +
-        '<div class="gauge-sub">' + esc(fmtBps(peakDir)) + (speed ? ' of ' + esc(fmtBps(speed)) + ' link' : ' (peak in range)') +
+        '<div class="gauge-value">' + esc(speed ? pct.toFixed(1) + '%' : fmtBps(peakDir)) + '</div>' +
+        '<div class="gauge-sub">' + (speed
+          ? esc(fmtBps(peakDir)) + ' of ' + esc(fmtBps(speed)) + ' link'
+          : 'peak in range ' + esc(fmtBps(denom)) + ' · link speed unknown') +
         ' · Download ' + esc(fmtBps(lastOut)) + ' · Upload ' + esc(fmtBps(lastIn)) + '</div></div>';
       const canvas = $('canvas', bodyEl);
-      requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, pct); });
+      requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, pct, !speed); });
     } else if (panel.type === 'table') {
       const rows = points.slice(-30).reverse().map((p, i, arr) => {
         const idx = points.length - 1 - i;
@@ -1615,16 +1621,19 @@ async function viewDashboard(main, seq, id, keepData) {
   try { await loadInterfaces(true); } catch (_) {}
   if (seq !== state.renderSeq) return;
   const dev = state.device || {};
-  const totDown = dev.download_bps != null ? num(dev.download_bps) : state.interfaces.reduce((s, i) => s + num(i.out_bps), 0);
-  const totUp = dev.upload_bps != null ? num(dev.upload_bps) : state.interfaces.reduce((s, i) => s + num(i.in_bps), 0);
+  const ingress = dev.ingress_bps != null ? num(dev.ingress_bps) : state.interfaces.reduce((s, i) => s + num(i.in_bps), 0);
+  const egress = dev.egress_bps != null ? num(dev.egress_bps) : state.interfaces.reduce((s, i) => s + num(i.out_bps), 0);
+  const throughput = dev.throughput_bps != null ? num(dev.throughput_bps) : Math.max(ingress, egress);
+  const combined = dev.combined_bps != null ? num(dev.combined_bps) : ingress + egress;
   const deviceStrip =
     '<section class="card card-pad device-card"><div class="device-head">' +
-    '<div><h3>Total device speed</h3><p class="muted">Sum of all ' + state.interfaces.length +
-    ' interfaces · single latest 3-minute bucket · download = out of interface, upload = into interface</p></div>' +
-    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download</div>' +
-     '<div class="stat-value">' + esc(fmtBps(totDown)) + '</div></div>' +
-    '<div class="stat-dir stat-up"><div class="stat-dir-label">Upload</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totUp)) + '</div></div></div></div></section>';
+    '<div><h3>Total device speed</h3><p class="muted">Total = ingress + egress over all interfaces, latest 3-minute bucket. ' +
+    'The same flows enter and leave the device, so ingress and egress are equal; one-way throughput (nfsen-ng total) is half of the combined total.</p></div>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total (in + out)</div>' +
+     '<div class="stat-value">' + esc(fmtBps(combined)) + '</div>' +
+     '<div class="stat-sub">in ' + esc(fmtBps(ingress)) + ' · out ' + esc(fmtBps(egress)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Throughput (one-way)</div>' +
+    '<div class="stat-value">' + esc(fmtBps(throughput)) + '</div></div></div></div></section>';
   main.innerHTML = rangeToolbarHtml(extra) + deviceStrip +
     (d.panels.length
       ? '<div class="dash-grid" id="dash-grid"></div>'
@@ -1969,17 +1978,20 @@ async function viewInterfaces(main, seq) {
   }
   const up = list.filter((i) => String(i.status || 'up').toLowerCase() === 'up').length;
   const dev2 = state.device || {};
-  const totDownBps = dev2.download_bps != null ? num(dev2.download_bps) : list.reduce((s, i) => s + num(i.out_bps), 0);
-  const totUpBps = dev2.upload_bps != null ? num(dev2.upload_bps) : list.reduce((s, i) => s + num(i.in_bps), 0);
+  const ingressBps = dev2.ingress_bps != null ? num(dev2.ingress_bps) : list.reduce((s, i) => s + num(i.in_bps), 0);
+  const egressBps = dev2.egress_bps != null ? num(dev2.egress_bps) : list.reduce((s, i) => s + num(i.out_bps), 0);
+  const throughputBps = dev2.throughput_bps != null ? num(dev2.throughput_bps) : Math.max(ingressBps, egressBps);
+  const combinedBps = dev2.combined_bps != null ? num(dev2.combined_bps) : ingressBps + egressBps;
   const router = (list[0] && list[0].router_name) || 'Cisco7606';
   main.innerHTML =
     '<section class="card card-pad device-card"><div class="device-head">' +
     '<div><h3>' + esc(router) + '</h3><p class="muted">Flow exporter · ' + list.length +
     ' interfaces · ' + up + ' up · ' + (list.length - up) + ' down</p></div>' +
-    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total download</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totDownBps)) + '</div></div>' +
-    '<div class="stat-dir stat-up"><div class="stat-dir-label">Total upload</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totUpBps)) + '</div></div></div></div></section>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total (in + out)</div>' +
+    '<div class="stat-value">' + esc(fmtBps(combinedBps)) + '</div>' +
+    '<div class="stat-sub">in ' + esc(fmtBps(ingressBps)) + ' · out ' + esc(fmtBps(egressBps)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Throughput (one-way)</div>' +
+    '<div class="stat-value">' + esc(fmtBps(throughputBps)) + '</div></div></div></div></section>' +
     '<div class="stat-cards">' +
     kpi('Interfaces', String(list.length), up + ' up · ' + (list.length - up) + ' down') +
     kpi('Total received', fmtBytes(list.reduce((s, i) => s + num(i.in_bytes), 0)), 'all interfaces, all time') +

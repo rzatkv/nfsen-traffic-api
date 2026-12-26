@@ -76,19 +76,32 @@ def interfaces():
     return out
 
 def device_totals():
-    """Total device speed from ONE latest bucket (never mixing each
-    interface's own latest bucket, which inflated/misaligned the total).
-    download = SUM(out_bytes), upload = SUM(in_bytes) for that bucket."""
+    """Device throughput from ONE latest bucket.
+
+    Every flow is counted once on its input interface (in_bytes) and
+    once on its output interface (out_bytes), so SUM(in) == SUM(out)
+    == total flow bytes -- the same total nfsen-ng shows. Labelling
+    those two sums "download"/"upload" was wrong: they are the same
+    traffic entering and leaving, hence always equal. Correct totals:
+      throughput_bps = one-way device throughput (nfsen-ng total)
+      ingress_bps / egress_bps = aggregate in / out over all ports
+      combined_bps = ingress+egress (traffic handled by all ports;
+                     counts each flow twice, in + out)
+    Per-interface download/upload keep customer-view semantics."""
     row = db.one("SELECT MAX(bucket_ts) m FROM buckets")
     ts = row["m"] if row else None
     if not ts:
         return {"bucket_ts": None, "in_bps": 0, "out_bps": 0,
-                "upload_bps": 0, "download_bps": 0}
+                "upload_bps": 0, "download_bps": 0, "throughput_bps": 0,
+                "ingress_bps": 0, "egress_bps": 0, "combined_bps": 0}
     r = db.one("SELECT SUM(in_bytes) i, SUM(out_bytes) o FROM buckets WHERE bucket_ts=?", (ts,)) or {}
     in_bps = int(r.get("i") or 0) * 8 / 180
     out_bps = int(r.get("o") or 0) * 8 / 180
     return {"bucket_ts": int(ts), "in_bps": in_bps, "out_bps": out_bps,
-            "upload_bps": in_bps, "download_bps": out_bps}
+            "upload_bps": in_bps, "download_bps": out_bps,
+            "throughput_bps": max(in_bps, out_bps),
+            "ingress_bps": in_bps, "egress_bps": out_bps,
+            "combined_bps": in_bps + out_bps}
 
 def _env_file(path):
     out={}
