@@ -65,10 +65,30 @@ def interfaces():
         # Current speed = exact bytes in the latest 3-minute bucket.
         d["in_bps"] = int(last.get("in_bytes") or 0) * 8 / 180
         d["out_bps"] = int(last.get("out_bytes") or 0) * 8 / 180
+        # Customer-view direction, identical to nfsen-traffic-api/FlowDS:
+        # upload = flow input interface (customer -> router) = in_bytes
+        # download = flow output interface (router -> customer) = out_bytes
+        d["upload_bps"] = d["in_bps"]; d["download_bps"] = d["out_bps"]
+        d["upload_bytes"] = d["in_bytes"]; d["download_bytes"] = d["out_bytes"]
         d["last_seen"] = int(last["bucket_ts"]) if last.get("bucket_ts") else None
         d["status"] = "up" if d["last_seen"] and now() - d["last_seen"] < 900 else "down"
         out.append(d)
     return out
+
+def device_totals():
+    """Total device speed from ONE latest bucket (never mixing each
+    interface's own latest bucket, which inflated/misaligned the total).
+    download = SUM(out_bytes), upload = SUM(in_bytes) for that bucket."""
+    row = db.one("SELECT MAX(bucket_ts) m FROM buckets")
+    ts = row["m"] if row else None
+    if not ts:
+        return {"bucket_ts": None, "in_bps": 0, "out_bps": 0,
+                "upload_bps": 0, "download_bps": 0}
+    r = db.one("SELECT SUM(in_bytes) i, SUM(out_bytes) o FROM buckets WHERE bucket_ts=?", (ts,)) or {}
+    in_bps = int(r.get("i") or 0) * 8 / 180
+    out_bps = int(r.get("o") or 0) * 8 / 180
+    return {"bucket_ts": int(ts), "in_bps": in_bps, "out_bps": out_bps,
+            "upload_bps": in_bps, "download_bps": out_bps}
 
 def _env_file(path):
     out={}
@@ -182,7 +202,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/v1/interfaces":
             if not (self.api_key_ok() or self.user()):
                 return self.send_json({"error": "unauthorized"}, 401)
-            return self.send_json({"interfaces": interfaces()})
+            return self.send_json({"interfaces": interfaces(), "device": device_totals()})
         if path in ("/api/v1/traffic/batch", "/api/v1/traffic"):
             if not (self.api_key_ok() or self.user()):
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -224,8 +244,8 @@ class H(BaseHTTPRequestHandler):
               "buckets":last["c"] if last else 0,
               "interfaces":len(interfaces()),
               "total_in_bytes":int((tot or {}).get("i") or 0),
-              "total_out_bytes":int((tot or {}).get("o") or 0)})
-        if path == "/api/interfaces": return self.send_json({"interfaces": interfaces()})
+              "total_out_bytes":int((tot or {}).get("o") or 0), "device": device_totals()})
+        if path == "/api/interfaces": return self.send_json({"interfaces": interfaces(), "device": device_totals()})
         if path == "/api/alerts":
             return self.send_json({"alerts": db.all(
                 "SELECT * FROM alerts ORDER BY started_at DESC LIMIT 50")})
@@ -254,6 +274,7 @@ class H(BaseHTTPRequestHandler):
                 pt["bucket_seconds"]=step
                 pt["in_bps"]=(int(pt["in_bytes"] or 0)*8)/step
                 pt["out_bps"]=(int(pt["out_bytes"] or 0)*8)/step
+                pt["upload_bps"]=pt["in_bps"]; pt["download_bps"]=pt["out_bps"]
             last=db.one("SELECT MAX(bucket_ts) m FROM buckets"); return self.send_json({"points":pts,"step":step,"server_time":now(),"last_bucket_ts":last["m"] if last else None})
         if path == "/api/daily":
             rows = db.all("""SELECT day date,ifindex,in_bytes,out_bytes,

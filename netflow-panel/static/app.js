@@ -135,7 +135,7 @@ function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 function seriesColors() {
-  return { in: cssVar('--green') || '#73bf69', out: cssVar('--blue') || '#5794f2',
+  return { in: cssVar('--green') || '#73bf69', out: cssVar('--blue') || '#5794f2', down: cssVar('--green') || '#73bf69', up: cssVar('--blue') || '#5794f2',
            packets: cssVar('--purple') || '#b877d9', flows: cssVar('--yellow') || '#fade2a' };
 }
 
@@ -1320,8 +1320,8 @@ async function renderPanelBody(panel, bodyEl) {
 
     if (panel.type === 'timeseries') {
       const series = [
-        { label: 'Download', color: colors.in, data: inRate, fill: true },
-        { label: 'Upload', color: colors.out, data: outRate, fill: true },
+        { label: 'Download', color: colors.down, data: outRate, fill: true },
+        { label: 'Upload', color: colors.up, data: inRate, fill: true },
       ];
       bodyEl.innerHTML = '<canvas class="chart" aria-label="' + esc(panel.title) + ' chart"></canvas>' + legendHtml(series, fmtBps);
       const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to });
@@ -1333,18 +1333,18 @@ async function renderPanelBody(panel, bodyEl) {
       const totalOut = points.reduce((s, p) => s + p.out_bytes, 0);
             const peakIn = Math.max(...inRate.map((d) => d.v)), peakOut = Math.max(...outRate.map((d) => d.v));
       bodyEl.innerHTML = '<div class="stat-split">' +
-        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.in) + '"></span>Download</div>' +
-        '<div class="stat-value">' + esc(fmtBps(lastIn)) + '</div>' +
-        '<div class="stat-sub">Peak ' + esc(fmtBps(peakIn)) + ' · Total ' + esc(fmtBytes(totalIn)) + '</div>' +
-        '<canvas class="spark spark-down" aria-hidden="true"></canvas></div>' +
-        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.out) + '"></span>Upload</div>' +
+        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.down) + '"></span>Download</div>' +
         '<div class="stat-value">' + esc(fmtBps(lastOut)) + '</div>' +
         '<div class="stat-sub">Peak ' + esc(fmtBps(peakOut)) + ' · Total ' + esc(fmtBytes(totalOut)) + '</div>' +
+        '<canvas class="spark spark-down" aria-hidden="true"></canvas></div>' +
+        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.up) + '"></span>Upload</div>' +
+        '<div class="stat-value">' + esc(fmtBps(lastIn)) + '</div>' +
+        '<div class="stat-sub">Peak ' + esc(fmtBps(peakIn)) + ' · Total ' + esc(fmtBytes(totalIn)) + '</div>' +
         '<canvas class="spark spark-up" aria-hidden="true"></canvas></div></div>';
       requestAnimationFrame(() => {
         const sd = $('canvas.spark-down', bodyEl), su = $('canvas.spark-up', bodyEl);
-        if (sd && sd.isConnected) drawSparkline(sd, inRate, colors.in);
-        if (su && su.isConnected) drawSparkline(su, outRate, colors.out);
+        if (sd && sd.isConnected) drawSparkline(sd, outRate, colors.down);
+        if (su && su.isConnected) drawSparkline(su, inRate, colors.up);
       });
     } else if (panel.type === 'gauge') {
       const speed = ifaceSpeedBps(findInterface(iface));
@@ -1356,15 +1356,15 @@ async function renderPanelBody(panel, bodyEl) {
       bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Utilisation gauge"></canvas>' +
         '<div class="gauge-value">' + esc(pct.toFixed(1)) + '%</div>' +
         '<div class="gauge-sub">' + esc(fmtBps(peakDir)) + (speed ? ' of ' + esc(fmtBps(speed)) + ' link' : ' (peak in range)') +
-        ' · Download ' + esc(fmtBps(lastIn)) + ' · Upload ' + esc(fmtBps(lastOut)) + '</div></div>';
+        ' · Download ' + esc(fmtBps(lastOut)) + ' · Upload ' + esc(fmtBps(lastIn)) + '</div></div>';
       const canvas = $('canvas', bodyEl);
       requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, pct); });
     } else if (panel.type === 'table') {
       const rows = points.slice(-30).reverse().map((p, i, arr) => {
         const idx = points.length - 1 - i;
         return '<tr><td>' + esc(fmtDateTime(p.ts)) + '</td>' +
+           '<td class="num">' + esc(fmtBps(outRate[idx].v)) + '</td>' +
           '<td class="num">' + esc(fmtBps(inRate[idx].v)) + '</td>' +
-          '<td class="num">' + esc(fmtBps(outRate[idx].v)) + '</td>' +
           '<td class="num">' + esc(fmtBytes(p.in_bytes + p.out_bytes)) + '</td>' +
           '<td class="num">' + esc(fmtInt(p.in_packets + p.out_packets)) + '</td>' +
           '<td class="num">' + esc(fmtInt(p.flows)) + '</td></tr>';
@@ -1406,17 +1406,21 @@ async function renderTopPanel(panel, bodyEl, colors) {
     return '<div class="top-row"><span class="top-name" title="' + esc(r.name) + '">' + esc(r.name) + '</span>' +
       '<span class="top-bar"><span class="seg-in" style="width:' + inPct.toFixed(1) + '%"></span>' +
       '<span class="seg-out" style="width:' + outPct.toFixed(1) + '%"></span></span>' +
-      '<span class="top-val">↓ ' + esc(fmtBytes(r.inB)) + ' · ↑ ' + esc(fmtBytes(r.outB)) + '</span></div>';
+       '<span class="top-val">↓ ' + esc(fmtBytes(r.outB)) + ' · ↑ ' + esc(fmtBytes(r.inB)) + '</span></div>';
   }).join('') + '</div>' +
-  '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> Download</span>' +
-  '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Upload</span></div>';
+  '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.down) + '"></span> Download</span>' +
+  '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.up) + '"></span> Upload</span></div>';
 }
 
+/* Direction (customer view, same as nfsen-traffic-api/FlowDS):
+   upload = in_bytes (customer -> router, flow input interface),
+   download = out_bytes (router -> customer, flow output interface). */
 /* ============================== dashboards ============================== */
 async function loadInterfaces(force) {
   if (state.interfaces.length && !force) return state.interfaces;
   const data = await apiGet('/api/interfaces');
   state.interfaces = asList(data, ['interfaces']);
+  state.device = (data && data.device) || null;
   return state.interfaces;
 }
 function defaultDashboardId() {
@@ -1610,16 +1614,17 @@ async function viewDashboard(main, seq, id, keepData) {
 
   try { await loadInterfaces(true); } catch (_) {}
   if (seq !== state.renderSeq) return;
-  const totIn = state.interfaces.reduce((s, i) => s + num(i.in_bps), 0);
-  const totOut = state.interfaces.reduce((s, i) => s + num(i.out_bps), 0);
+  const dev = state.device || {};
+  const totDown = dev.download_bps != null ? num(dev.download_bps) : state.interfaces.reduce((s, i) => s + num(i.out_bps), 0);
+  const totUp = dev.upload_bps != null ? num(dev.upload_bps) : state.interfaces.reduce((s, i) => s + num(i.in_bps), 0);
   const deviceStrip =
     '<section class="card card-pad device-card"><div class="device-head">' +
     '<div><h3>Total device speed</h3><p class="muted">Sum of all ' + state.interfaces.length +
-    ' interfaces · latest 3-minute bucket</p></div>' +
+    ' interfaces · single latest 3-minute bucket · download = out of interface, upload = into interface</p></div>' +
     '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totIn)) + '</div></div>' +
+     '<div class="stat-value">' + esc(fmtBps(totDown)) + '</div></div>' +
     '<div class="stat-dir stat-up"><div class="stat-dir-label">Upload</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totOut)) + '</div></div></div></div></section>';
+    '<div class="stat-value">' + esc(fmtBps(totUp)) + '</div></div></div></div></section>';
   main.innerHTML = rangeToolbarHtml(extra) + deviceStrip +
     (d.panels.length
       ? '<div class="dash-grid" id="dash-grid"></div>'
@@ -1885,8 +1890,8 @@ async function viewExplore(main, seq) {
     if (state.exploreMetric === 'packets') {
       format = (v) => fmtCount(v) + ' pps';
       series = [
-        { label: 'Download packets', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.in_packets / stepSec })) },
-        { label: 'Upload packets', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.out_packets / stepSec })) },
+        { label: 'Download packets', color: colors.down, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.out_packets / stepSec })) },
+        { label: 'Upload packets', color: colors.up, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.in_packets / stepSec })) },
       ];
     } else if (state.exploreMetric === 'flows') {
       format = (v) => fmtCount(v) + ' flows';
@@ -1894,8 +1899,8 @@ async function viewExplore(main, seq) {
     } else {
       format = fmtBps;
       series = [
-        { label: 'Download', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.in_bytes * 8) / stepSec })) },
-        { label: 'Upload', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.out_bytes * 8) / stepSec })) },
+        { label: 'Download', color: colors.down, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.out_bytes * 8) / stepSec })) },
+        { label: 'Upload', color: colors.up, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.in_bytes * 8) / stepSec })) },
       ];
     }
     const totalIn = points.reduce((s, p) => s + p.in_bytes, 0);
@@ -1909,10 +1914,10 @@ async function viewExplore(main, seq) {
 
     body.innerHTML =
       '<div class="stat-cards">' +
-      kpi('Download total', fmtBytes(totalIn), 'avg ' + fmtBps(avgIn)) +
-      kpi('Upload total', fmtBytes(totalOut), 'avg ' + fmtBps(avgOut)) +
-      kpi('Peak download', fmtBps(peakIn), speed ? (peakIn / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
-      kpi('Peak upload', fmtBps(peakOut), speed ? (peakOut / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
+      kpi('Download total', fmtBytes(totalOut), 'avg ' + fmtBps(avgOut)) +
+      kpi('Upload total', fmtBytes(totalIn), 'avg ' + fmtBps(avgIn)) +
+      kpi('Peak download', fmtBps(peakOut), speed ? (peakOut / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
+      kpi('Peak upload', fmtBps(peakIn), speed ? (peakIn / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
       kpi('Flows', fmtCount(totalFlows), points.length + ' intervals · step ' + stepSec + 's') +
       '</div>' +
       '<section class="card card-pad"><h3 style="margin-bottom:10px">' + esc(iface) + ' — ' +
@@ -1925,10 +1930,10 @@ async function viewExplore(main, seq) {
       '<th class="num">Packets</th><th class="num">Flows</th></tr></thead><tbody>' +
       points.slice(-50).reverse().map((p) =>
         '<tr><td>' + esc(fmtDateTime(p.ts)) + '</td>' +
+         '<td class="num">' + esc(fmtBps((p.out_bytes * 8) / stepSec)) + '</td>' +
         '<td class="num">' + esc(fmtBps((p.in_bytes * 8) / stepSec)) + '</td>' +
-        '<td class="num">' + esc(fmtBps((p.out_bytes * 8) / stepSec)) + '</td>' +
-        '<td class="num">' + esc(fmtBytes(p.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtBytes(p.out_bytes)) + '</td>' +
+        '<td class="num">' + esc(fmtBytes(p.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtInt(p.in_packets + p.out_packets)) + '</td>' +
         '<td class="num">' + esc(fmtInt(p.flows)) + '</td></tr>').join('') +
       '</tbody></table></div>';
@@ -1963,17 +1968,18 @@ async function viewInterfaces(main, seq) {
     return;
   }
   const up = list.filter((i) => String(i.status || 'up').toLowerCase() === 'up').length;
-  const totInBps = list.reduce((s, i) => s + num(i.in_bps), 0);
-  const totOutBps = list.reduce((s, i) => s + num(i.out_bps), 0);
+  const dev2 = state.device || {};
+  const totDownBps = dev2.download_bps != null ? num(dev2.download_bps) : list.reduce((s, i) => s + num(i.out_bps), 0);
+  const totUpBps = dev2.upload_bps != null ? num(dev2.upload_bps) : list.reduce((s, i) => s + num(i.in_bps), 0);
   const router = (list[0] && list[0].router_name) || 'Cisco7606';
   main.innerHTML =
     '<section class="card card-pad device-card"><div class="device-head">' +
     '<div><h3>' + esc(router) + '</h3><p class="muted">Flow exporter · ' + list.length +
     ' interfaces · ' + up + ' up · ' + (list.length - up) + ' down</p></div>' +
     '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total download</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totInBps)) + '</div></div>' +
+    '<div class="stat-value">' + esc(fmtBps(totDownBps)) + '</div></div>' +
     '<div class="stat-dir stat-up"><div class="stat-dir-label">Total upload</div>' +
-    '<div class="stat-value">' + esc(fmtBps(totOutBps)) + '</div></div></div></div></section>' +
+    '<div class="stat-value">' + esc(fmtBps(totUpBps)) + '</div></div></div></div></section>' +
     '<div class="stat-cards">' +
     kpi('Interfaces', String(list.length), up + ' up · ' + (list.length - up) + ' down') +
     kpi('Total received', fmtBytes(list.reduce((s, i) => s + num(i.in_bytes), 0)), 'all interfaces, all time') +
@@ -1989,8 +1995,8 @@ async function viewInterfaces(main, seq) {
         '<td class="mono">' + esc(i.ifindex != null ? i.ifindex : '—') + '</td>' +
         '<td>' + esc(i.description || '—') + '</td>' +
         '<td><span class="badge ' + (status === 'up' ? 'badge-ok' : 'badge-err') + '">' + esc(status) + '</span></td>' +
-        '<td class="num"><strong>' + esc(fmtBps(num(i.in_bps))) + '</strong></td>' +
-        '<td class="num"><strong>' + esc(fmtBps(num(i.out_bps))) + '</strong></td>' +
+         '<td class="num"><strong>' + esc(fmtBps(num(i.download_bps != null ? i.download_bps : i.out_bps))) + '</strong></td>' +
+        '<td class="num"><strong>' + esc(fmtBps(num(i.upload_bps != null ? i.upload_bps : i.in_bps))) + '</strong></td>' +
         '<td class="num">' + esc(fmtBytes(i.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtBytes(i.out_bytes)) + '</td>' +
         '<td>' + esc(i.last_seen ? fmtDateTimeFull(i.last_seen) : '—') + '</td>' +
@@ -2067,8 +2073,8 @@ async function viewDaily(main, seq) {
       '</div>' +
       '<section class="card card-pad"><h3 style="margin-bottom:10px">Daily volume (all interfaces)</h3>' +
       '<div style="height:280px"><canvas id="daily-chart" style="width:100%;height:100%;display:block" aria-label="Daily volume chart"></canvas></div>' +
-      '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> Download</span>' +
-      '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Upload</span></div></section>' +
+      '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.down) + '"></span> Download</span>' +
+      '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.up) + '"></span> Upload</span></div></section>' +
       '<h3 style="margin:20px 0 10px">Breakdown</h3>' +
       '<div class="table-wrap"><table class="data"><thead><tr><th>Date</th><th>Interface</th>' +
       '<th class="num">In</th><th class="num">Out</th><th class="num">Total</th><th class="num">Share</th></tr></thead><tbody>' +
@@ -2085,8 +2091,8 @@ async function viewDaily(main, seq) {
       drawBarChart(canvas,
         dates.map((d) => d.slice(5)),
         [
-          { label: 'In', color: colors.in, data: dates.map((d) => byDate.get(d).inB) },
-          { label: 'Out', color: colors.out, data: dates.map((d) => byDate.get(d).outB) },
+          { label: 'Download', color: colors.down, data: dates.map((d) => byDate.get(d).outB) },
+          { label: 'Upload', color: colors.up, data: dates.map((d) => byDate.get(d).inB) },
         ],
         fmtBytes);
     };

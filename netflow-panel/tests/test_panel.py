@@ -52,3 +52,22 @@ class T2(unittest.TestCase):
         db=DB();db.init()
         r=import_nfsen_ng(db,src)
         self.assertGreaterEqual(r["imported"],1)
+
+class T3(unittest.TestCase):
+    def test_direction_semantics(self):
+        # Customer 84 downloads 1000 (router->customer: in=58,out=84)
+        # and uploads 500 (customer->router: in=84,out=58).
+        a = parse_nfdump_csv(CSV)
+        self.assertEqual(a[84]["out_bytes"], 1000)  # download
+        self.assertEqual(a[84]["in_bytes"], 500)    # upload
+    def test_device_total_single_bucket(self):
+        from app import server
+        db = DB(); db.init(); server.db = db
+        db.q("INSERT INTO buckets VALUES (?,?,?,?,?,?,?)", (4102444800, 58, 180000000, 90000000, 0, 0, 0))
+        db.q("INSERT INTO buckets VALUES (?,?,?,?,?,?,?)", (4102444800, 84, 90000000, 180000000, 0, 0, 0))
+        db.q("INSERT INTO buckets VALUES (?,?,?,?,?,?,?)", (4102444620, 84, 999999999, 999999999, 0, 0, 0))
+        if db.sqlite: db.conn.commit()
+        d = server.device_totals()
+        self.assertEqual(d["bucket_ts"], 4102444800)
+        self.assertEqual(d["download_bps"], 270000000*8/180)
+        self.assertEqual(d["upload_bps"], 270000000*8/180)
