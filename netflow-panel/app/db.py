@@ -22,7 +22,8 @@ SCHEMA = [
  created_at BIGINT NOT NULL, last_used_at BIGINT NULL)""",
 """CREATE TABLE IF NOT EXISTS dashboards(
  id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, name VARCHAR(128) NOT NULL,
- panels TEXT NOT NULL, updated_at BIGINT NOT NULL)""",
+ panels TEXT NOT NULL, updated_at BIGINT NOT NULL,
+ device VARCHAR(128) NOT NULL DEFAULT '')""",
 """CREATE TABLE IF NOT EXISTS buckets(
  bucket_ts BIGINT NOT NULL, ifindex INT NOT NULL,
  in_bytes BIGINT NOT NULL DEFAULT 0, out_bytes BIGINT NOT NULL DEFAULT 0,
@@ -48,6 +49,12 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS interfaces_meta(
  ifindex INT PRIMARY KEY, router_name VARCHAR(128) NOT NULL,
  interface_name VARCHAR(255) NOT NULL, description VARCHAR(512) NOT NULL DEFAULT '',
+ updated_at BIGINT NOT NULL, manual TINYINT NOT NULL DEFAULT 0)""",
+"""CREATE TABLE IF NOT EXISTS devices(
+ id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(128) UNIQUE NOT NULL,
+ ip VARCHAR(64) NOT NULL DEFAULT '', flow_dir VARCHAR(512) NOT NULL DEFAULT '',
+ udp_port INT NOT NULL DEFAULT 9996, description VARCHAR(512) NOT NULL DEFAULT '',
+ active TINYINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL,
  updated_at BIGINT NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS alerts(
  id INT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(32) NOT NULL, message VARCHAR(512) NOT NULL,
@@ -118,6 +125,34 @@ class DB:
     def init(self):
         for s in SCHEMA:
             self.q(_sqlite_schema(s) if self.sqlite else s)
+        # Migration: manually edited interface metadata (manual=1) must
+        # never be overwritten by the collector sync.
+        try:
+            self.q("ALTER TABLE interfaces_meta ADD COLUMN manual "
+                   + ("INTEGER" if self.sqlite else "TINYINT")
+                   + " NOT NULL DEFAULT 0")
+            if self.sqlite: self.conn.commit()
+        except Exception:
+            pass
+        try:
+            self.q("ALTER TABLE dashboards ADD COLUMN device VARCHAR(128) NOT NULL DEFAULT ''")
+            if self.sqlite: self.conn.commit()
+        except Exception:
+            pass
+        # Seed the installed exporter as the first device so the panel
+        # is configurable graphically right after install.
+        try:
+            if not self.one("SELECT id FROM devices LIMIT 1"):
+                self.q("""INSERT INTO devices(name,ip,flow_dir,udp_port,description,active,created_at,updated_at)
+                           VALUES (?,?,?,?,?,1,?,?)""",
+                       (os.environ.get("ROUTER_NAME", "Cisco7606"),
+                        os.environ.get("EXPORTER_IP", ""),
+                        os.environ.get("NFLOW_DIR", "/data/nfsen-ng/live/Cisco7606"),
+                        int(os.environ.get("NFLOW_UDP_PORT", "9996")),
+                        "Flow exporter configured at install", now(), now()))
+                if self.sqlite: self.conn.commit()
+        except Exception:
+            pass
         # Sensible default alert rules, seeded once when none exist.
         # Fully editable/deletable in the panel afterwards.
         try:

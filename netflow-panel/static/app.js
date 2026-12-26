@@ -315,7 +315,7 @@ const demo = (() => {
   }
   const store = {
     dashboards: [
-      { id: 'demo-overview', name: 'Network Overview', panels: [
+      { id: 'demo-overview', name: 'Network Overview', device: 'Cisco7606', panels: [
         { id: 'p1', type: 'timeseries', title: 'WAN traffic', interface: 'eth0', x: 0, y: 0, w: 8, h: 4 },
         { id: 'p2', type: 'gauge', title: 'WAN utilisation', interface: 'eth0', x: 8, y: 0, w: 4, h: 4 },
         { id: 'p3', type: 'stat', title: 'LAN throughput', interface: 'eth1', x: 0, y: 4, w: 4, h: 3 },
@@ -323,7 +323,7 @@ const demo = (() => {
         { id: 'p5', type: 'table', title: 'Recent intervals (eth0)', interface: 'eth0', x: 8, y: 4, w: 4, h: 3 },
         { id: 'p6', type: 'timeseries', title: 'LAN traffic', interface: 'eth1', x: 0, y: 7, w: 12, h: 4 },
       ] },
-      { id: 'demo-tunnels', name: 'Tunnels & Storage', panels: [
+      { id: 'demo-tunnels', name: 'Tunnels & Storage', device: 'edge-router-2', panels: [
         { id: 'p1', type: 'timeseries', title: 'WireGuard', interface: 'wg0', x: 0, y: 0, w: 6, h: 4 },
         { id: 'p2', type: 'timeseries', title: 'Storage bond', interface: 'bond0', x: 6, y: 0, w: 6, h: 4 },
         { id: 'p3', type: 'stat', title: 'Tunnel throughput', interface: 'wg0', x: 0, y: 4, w: 6, h: 3 },
@@ -334,6 +334,12 @@ const demo = (() => {
       { id: 1, username: 'admin', role: 'admin', enabled: true, created_at: '2026-01-04T09:12:00Z', last_login: new Date(Date.now() - 36e5).toISOString() },
       { id: 2, username: 'noc-operator', role: 'viewer', enabled: true, created_at: '2026-02-11T14:03:00Z', last_login: new Date(Date.now() - 86400e3).toISOString() },
       { id: 3, username: 'auditor', role: 'viewer', enabled: false, created_at: '2026-03-02T08:40:00Z', last_login: null },
+    ],
+    devices: [
+      { id: 1, name: 'Cisco7606', ip: '172.16.1.233', flow_dir: '/data/nfsen-ng/live/Cisco7606', udp_port: 9996,
+        description: 'Core router — main flow exporter', active: 1, interfaces: 5, dashboards: 1, connected: true, status: 'connected' },
+      { id: 2, name: 'edge-router-2', ip: '172.16.1.240', flow_dir: '/data/nfsen-ng/live/edge-router-2', udp_port: 9996,
+        description: 'Edge router', active: 1, interfaces: 0, dashboards: 1, connected: false, status: 'configured' },
     ],
     keys: [
       { id: 1, name: 'grafana-exporter', prefix: 'nfk_live_9f2c', role: 'viewer', enabled: true, created_at: '2026-01-20T10:00:00Z', last_used_at: new Date(Date.now() - 42e4).toISOString(), expires_at: null },
@@ -499,6 +505,36 @@ const demo = (() => {
       };
     }
     if (p === '/api/interfaces') return { interfaces: clone(interfaces) };
+    const metaMatch = p.match(/^\/api\/interface-meta(?:\/(.+))?$/);
+    if (metaMatch) {
+      const id = metaMatch[1] ? Number(decodeURIComponent(metaMatch[1])) : null;
+      if (method === 'GET') {
+        const term = (q.get('q') || '').toLowerCase();
+        return { interfaces: clone(interfaces.filter((i) => !term ||
+          String(i.ifindex).includes(term) || (i.name || '').toLowerCase().includes(term) ||
+          (i.description || '').toLowerCase().includes(term))) };
+      }
+      if (method === 'POST' || method === 'PUT') {
+        const idx = method === 'PUT' ? id : Number(body && body.ifindex);
+        const name = String((body && (body.interface_name || body.name)) || '').trim();
+        if (!idx || idx < 1) fail(400, 'ifIndex must be a number');
+        if (!name) fail(400, 'interface name is required');
+        const ex = interfaces.find((i) => i.ifindex === idx);
+        if (method === 'POST' && ex) fail(409, 'ifIndex ' + idx + ' already exists; edit it instead');
+        if (ex) { ex.name = name; ex.description = (body && body.description) || '';
+          ex.router_name = (body && body.router_name) || ex.router_name; ex.manual = true; }
+        else interfaces.push({ name, ifindex: idx, router_name: (body && body.router_name) || 'Cisco7606',
+          description: (body && body.description) || '', status: 'down', manual: true,
+          in_bps: 0, out_bps: 0, in_bytes: 0, out_bytes: 0, last_seen: null });
+        interfaces.sort((a, b) => a.ifindex - b.ifindex);
+        return { ok: true, ifindex: idx };
+      }
+      if (method === 'DELETE' && id != null) {
+        const i = interfaces.findIndex((x) => x.ifindex === id);
+        if (i >= 0) interfaces.splice(i, 1);
+        return { ok: true };
+      }
+    }
     if (p === '/api/series') {
       const iface = q.get('interface') || 'eth0';
       const to = parseTs(q.get('to')) || Date.now();
@@ -506,7 +542,7 @@ const demo = (() => {
       const step = Math.max(5, num(q.get('step'), 60));
       return { interface: iface, points: series(iface, from, to, step) };
     }
-    if (p === '/api/daily') {
+    if (p === '/api/daily' || p === '/api/usage') {
       const to = parseTs(q.get('to')) || Date.now();
       const from = parseTs(q.get('from')) || to - 14 * 86400e3;
       const rows = [];
@@ -540,7 +576,7 @@ const demo = (() => {
         return clone(d);
       }
       if (method === 'POST') {
-        const d = { id: 'demo-' + (++seq), name: (body && body.name) || 'Untitled dashboard', panels: (body && body.panels) || [] };
+        const d = { id: 'demo-' + (++seq), name: (body && body.name) || 'Untitled dashboard', device: (body && body.device) || '', panels: (body && body.panels) || [] };
         store.dashboards.push(d);
         return clone(d);
       }
@@ -552,6 +588,33 @@ const demo = (() => {
       }
       if (method === 'DELETE' && id) {
         store.dashboards = store.dashboards.filter((x) => String(x.id) !== id);
+        return { ok: true };
+      }
+    }
+    const devMatch = p.match(/^\/api\/devices(?:\/(.+))?$/);
+    if (devMatch) {
+      const id = devMatch[1] ? Number(decodeURIComponent(devMatch[1])) : null;
+      if (method === 'GET') return { devices: clone(store.devices) };
+      if (method === 'POST' || method === 'PUT') {
+        const name = String((body && body.name) || '').trim();
+        if (!name) fail(400, 'device name is required');
+        if (store.devices.some((d) => d.name === name && d.id !== id)) fail(409, "device '" + name + "' already exists");
+        const fields = { name, ip: (body && body.ip) || '', flow_dir: (body && body.flow_dir) || '',
+          udp_port: Number((body && body.udp_port) || 9996), description: (body && body.description) || '',
+          active: body && body.active != null ? Number(body.active) : 1 };
+        if (method === 'POST') {
+          const d = Object.assign({ id: ++seq, interfaces: 0, dashboards: 0, connected: false, status: 'configured' }, fields);
+          store.devices.push(d);
+          return { ok: true, id: d.id };
+        }
+        const d = store.devices.find((x) => x.id === id);
+        if (!d) fail(404, 'Device not found.');
+        Object.assign(d, fields);
+        d.status = !d.active ? 'disabled' : (d.connected ? 'connected' : 'configured');
+        return { ok: true, id: d.id };
+      }
+      if (method === 'DELETE' && id != null) {
+        store.devices = store.devices.filter((d) => d.id !== id);
         return { ok: true };
       }
     }
@@ -1482,12 +1545,17 @@ function renderDashboardSubnav() {
 async function loadDashboards() {
   const data = await apiGet('/api/dashboards');
   state.dashboards = asList(data, ['dashboards']).map((d) => ({
-    id: d.id, name: d.name || 'Untitled dashboard',
+    id: d.id, name: d.name || 'Untitled dashboard', device: d.device || '',
     panels: asList(d.panels || [], []).map(normalizePanel),
     updated_at: d.updated_at || d.created_at || null,
   }));
   renderDashboardSubnav();
   return state.dashboards;
+}
+async function loadDevices() {
+  const data = await apiGet('/api/devices');
+  state.devices = asList(data, ['devices']);
+  return state.devices;
 }
 function defaultPanels() {
   return [
@@ -1502,7 +1570,7 @@ async function viewDashboards(main, seq) {
   setPage('Dashboards', 'Saved views of your flow data');
   main.innerHTML = loadingHtml('Loading dashboards…');
   try {
-    await Promise.all([loadInterfaces(), loadDashboards()]);
+    await Promise.all([loadInterfaces(), loadDashboards(), loadDevices().catch(() => { state.devices = []; })]);
   } catch (err) {
     if (seq !== state.renderSeq) return;
     main.innerHTML = errorHtml(err, 'retry-btn');
@@ -1510,10 +1578,14 @@ async function viewDashboards(main, seq) {
     return;
   }
   if (seq !== state.renderSeq) return;
-  const cards = state.dashboards.map((d) =>
+  const deviceFilter = state.dashDeviceFilter || '';
+  const visibleDashboards = deviceFilter
+    ? state.dashboards.filter((d) => (d.device || '') === deviceFilter)
+    : state.dashboards;
+  const cards = visibleDashboards.map((d) =>
     '<article class="card dash-card" data-open="' + esc(d.id) + '" tabindex="0" role="button" aria-label="Open dashboard ' + esc(d.name) + '">' +
     '<h3>' + esc(d.name) + (String(d.id)===String(defaultDashboardId()) ? ' <span class="badge badge-ok">Default</span>' : '') + '</h3>' +
-    '<p class="dash-meta">' + d.panels.length + ' panel' + (d.panels.length === 1 ? '' : 's') +
+    '<p class="dash-meta">' + (d.device ? esc(d.device) + ' · ' : '') + d.panels.length + ' panel' + (d.panels.length === 1 ? '' : 's') +
     (d.updated_at ? ' · Updated ' + esc(fmtDateTimeFull(d.updated_at)) : '') + '</p>' +
     '<div class="dash-foot"><span class="badge">' + esc(d.panels.map((p) => panelTypeLabel(p.type)).filter((v, i, a) => a.indexOf(v) === i).join(' · ') || 'Empty') + '</span>' +
     '<span class="spacer"></span>' +
@@ -1525,29 +1597,39 @@ async function viewDashboards(main, seq) {
     '</div></article>').join('');
 
   main.innerHTML =
-    '<div class="toolbar"><span class="muted">' + state.dashboards.length + ' dashboard' +
-    (state.dashboards.length === 1 ? '' : 's') + '</span><span class="spacer"></span>' +
+    '<div class="toolbar"><label>Device <select id="dash-device-filter" style="width:auto">' +
+    '<option value="">All devices</option>' +
+    (state.devices || []).map((dev) => '<option value="' + esc(dev.name) + '"' +
+      (deviceFilter === dev.name ? ' selected' : '') + '>' + esc(dev.name) + '</option>').join('') +
+    '</select></label><span class="muted">' + visibleDashboards.length + ' of ' + state.dashboards.length +
+    ' dashboards</span><span class="spacer"></span>' +
     '<button class="btn btn-primary" id="new-dashboard" type="button">+ New dashboard</button></div>' +
-    (state.dashboards.length
+    (visibleDashboards.length
       ? '<div class="grid-cards">' + cards + '</div>'
+      : state.dashboards.length
+        ? '<div class="card empty"><h3>No dashboards for this device</h3><p>Create one and assign it to ' + esc(deviceFilter) + '.</p></div>'
       : '<div class="card empty"><h3>No dashboards yet</h3><p>Create your first dashboard to arrange traffic panels.</p>' +
         '<button class="btn btn-primary" id="new-dashboard-empty" type="button">+ New dashboard</button></div>');
 
   async function createDashboard() {
     const values = await openModal({
       title: 'New dashboard',
-      fields: [{ name: 'name', label: 'Name', value: 'Network Overview', required: true }],
+      fields: [{ name: 'name', label: 'Name', value: 'Network Overview', required: true },
+        { name: 'device', label: 'Device', type: 'select', value: deviceFilter || ((state.devices || [])[0] || {}).name || '',
+          options: [{ value: '', label: 'No device' }].concat((state.devices || []).map((dev) => ({ value: dev.name, label: dev.name }))) }],
       submitLabel: 'Create dashboard',
     });
     if (!values) return;
     try {
-      const created = await api('POST', '/api/dashboards', { name: values.name, panels: defaultPanels() });
+      const created = await api('POST', '/api/dashboards', { name: values.name, device: values.device, panels: defaultPanels() });
       toast('Dashboard created.', 'ok');
       const id = created && (created.id != null ? created.id : created.dashboard && created.dashboard.id);
       location.hash = id != null ? '#/dashboard/' + encodeURIComponent(id) : '#/dashboards';
       if (id == null) renderRoute();
     } catch (err) { toast(err.message, 'err'); }
   }
+  const df = $('#dash-device-filter');
+  if (df) df.addEventListener('change', () => { state.dashDeviceFilter = df.value; renderRoute(); });
   const nb = $('#new-dashboard'); if (nb) nb.addEventListener('click', createDashboard);
   const ne = $('#new-dashboard-empty'); if (ne) ne.addEventListener('click', createDashboard);
 
@@ -1571,14 +1653,16 @@ async function viewDashboards(main, seq) {
     const d = state.dashboards.find((x) => String(x.id) === btn.dataset.rename);
     if (!d) return;
     const values = await openModal({
-      title: 'Rename dashboard',
-      fields: [{ name: 'name', label: 'Name', value: d.name, required: true }],
-      submitLabel: 'Rename',
+      title: 'Edit dashboard',
+      fields: [{ name: 'name', label: 'Name', value: d.name, required: true },
+        { name: 'device', label: 'Device', type: 'select', value: d.device || '',
+          options: [{ value: '', label: 'No device' }].concat((state.devices || []).map((dev) => ({ value: dev.name, label: dev.name }))) }],
+      submitLabel: 'Save dashboard',
     });
     if (!values || values.name === d.name) return;
     try {
-      await api('PUT', '/api/dashboards/' + encodeURIComponent(d.id), { name: values.name, panels: d.panels });
-      toast('Dashboard renamed.', 'ok');
+      await api('PUT', '/api/dashboards/' + encodeURIComponent(d.id), { name: values.name, device: values.device, panels: d.panels });
+      toast('Dashboard saved.', 'ok');
       renderRoute();
     } catch (err) { toast(err.message, 'err'); }
   }));
@@ -1602,7 +1686,7 @@ async function saveDashboard() {
   const d = state.dashboard;
   if (!d) return;
   try {
-    await api('PUT', '/api/dashboards/' + encodeURIComponent(d.id), { name: d.name, panels: d.panels });
+    await api('PUT', '/api/dashboards/' + encodeURIComponent(d.id), { name: d.name, device: d.device || '', panels: d.panels });
     const el = $('#save-state');
     if (el) el.textContent = 'Saved ' + fmtTime(Date.now());
   } catch (err) {
@@ -1684,9 +1768,11 @@ async function viewDashboard(main, seq, id, keepData) {
   const renameBtn = $('#rename-dashboard');
   if (renameBtn) renameBtn.addEventListener('click', async () => {
     const values = await openModal({
-      title: 'Rename dashboard',
-      fields: [{ name: 'name', label: 'Name', value: d.name, required: true }],
-      submitLabel: 'Rename',
+      title: 'Edit dashboard',
+      fields: [{ name: 'name', label: 'Name', value: d.name, required: true },
+        { name: 'device', label: 'Device', type: 'select', value: d.device || '',
+          options: [{ value: '', label: 'No device' }].concat((state.devices || []).map((dev) => ({ value: dev.name, label: dev.name }))) }],
+      submitLabel: 'Save dashboard',
     });
     if (!values) return;
     d.name = values.name;
@@ -2019,6 +2105,7 @@ async function viewInterfaces(main, seq) {
   const throughputBps = dev2.throughput_bps != null ? num(dev2.throughput_bps) : Math.max(ingressBps, egressBps);
   const combinedBps = dev2.combined_bps != null ? num(dev2.combined_bps) : ingressBps + egressBps;
   const router = (list[0] && list[0].router_name) || 'Cisco7606';
+  const isAdmin = !state.user || state.user.role === 'admin';
   main.innerHTML =
     '<section class="card card-pad device-card"><div class="device-head">' +
     '<div><h3>' + esc(router) + '</h3><p class="muted">Flow exporter · ' + list.length +
@@ -2034,26 +2121,94 @@ async function viewInterfaces(main, seq) {
     kpi('Total received', fmtBytes(list.reduce((s, i) => s + num(i.in_bytes), 0)), 'all interfaces, all time') +
     kpi('Total sent', fmtBytes(list.reduce((s, i) => s + num(i.out_bytes), 0)), 'all interfaces, all time') +
     '</div>' +
-    '<div class="table-wrap"><table class="data"><thead><tr><th>Interface name</th><th>ifIndex</th>' +
-    '<th>Description</th><th>Status</th><th class="num">In speed</th><th class="num">Out speed</th>' +
-    '<th class="num">Received</th><th class="num">Sent</th><th>Last seen</th><th></th></tr></thead><tbody>' +
-    list.map((i) => {
-      const name = ifaceName(i);
-      const status = String(i.status || 'up').toLowerCase();
-      return '<tr><td><span class="cell-main">' + esc(name) + '</span></td>' +
-        '<td class="mono">' + esc(i.ifindex != null ? i.ifindex : '—') + '</td>' +
-        '<td>' + esc(i.description || '—') + '</td>' +
-        '<td><span class="badge ' + (status === 'up' ? 'badge-ok' : 'badge-err') + '">' + esc(status) + '</span></td>' +
-         '<td class="num"><strong>' + esc(fmtBps(num(i.in_bps))) + '</strong></td>' +
-        '<td class="num"><strong>' + esc(fmtBps(num(i.out_bps))) + '</strong></td>' +
-        '<td class="num">' + esc(fmtBytes(i.in_bytes)) + '</td>' +
-        '<td class="num">' + esc(fmtBytes(i.out_bytes)) + '</td>' +
-        '<td>' + esc(i.last_seen ? fmtDateTimeFull(i.last_seen) : '—') + '</td>' +
-        '<td class="row-actions"><a class="btn btn-secondary btn-sm" href="#/explore" data-explore="' + esc(name) + '">Explore</a></td></tr>';
-    }).join('') + '</tbody></table></div>';
-  $$('[data-explore]', main).forEach((a) => a.addEventListener('click', () => {
-    state.exploreInterface = a.dataset.explore;
-  }));
+    '<div class="toolbar"><label>Search <input type="search" id="iface-search" placeholder="ifIndex, name or description" value="' +
+    esc(state.ifaceSearch || '') + '" style="width:280px"></label>' +
+    '<span class="muted" id="iface-count"></span><span class="spacer"></span>' +
+    (isAdmin ? '<button class="btn btn-primary" id="iface-add" type="button">+ Add interface</button>' : '') +
+    '</div><div id="iface-table"></div>';
+  const editIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg>';
+  const delIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>';
+  function renderRows() {
+    const term = String(state.ifaceSearch || '').trim().toLowerCase();
+    const rows = list.filter((i) => !term || String(i.ifindex).includes(term) ||
+      ifaceName(i).toLowerCase().includes(term) ||
+      String(i.description || '').toLowerCase().includes(term) ||
+      String(i.router_name || '').toLowerCase().includes(term));
+    $('#iface-count', main).textContent = rows.length + ' of ' + list.length + ' interfaces';
+    $('#iface-table', main).innerHTML = rows.length
+      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Interface name</th><th>ifIndex</th>' +
+        '<th>Description</th><th>Status</th><th class="num">In speed</th><th class="num">Out speed</th>' +
+        '<th class="num">Received</th><th class="num">Sent</th><th>Last seen</th><th></th></tr></thead><tbody>' +
+        rows.map((i) => {
+          const name = ifaceName(i);
+          const status = String(i.status || 'up').toLowerCase();
+          return '<tr><td><span class="cell-main">' + esc(name) + '</span>' +
+            (i.manual ? '<span class="cell-sub">edited manually</span>' : '') + '</td>' +
+            '<td class="mono">' + esc(i.ifindex != null ? i.ifindex : '—') + '</td>' +
+            '<td>' + esc(i.description || '—') + '</td>' +
+            '<td><span class="badge ' + (status === 'up' ? 'badge-ok' : 'badge-err') + '">' + esc(status) + '</span></td>' +
+            '<td class="num"><strong>' + esc(fmtBps(num(i.in_bps))) + '</strong></td>' +
+            '<td class="num"><strong>' + esc(fmtBps(num(i.out_bps))) + '</strong></td>' +
+            '<td class="num">' + esc(fmtBytes(i.in_bytes)) + '</td>' +
+            '<td class="num">' + esc(fmtBytes(i.out_bytes)) + '</td>' +
+            '<td>' + esc(i.last_seen ? fmtDateTimeFull(i.last_seen) : '—') + '</td>' +
+            '<td><div class="row-actions"><a class="btn btn-secondary btn-sm" href="#/explore" data-explore="' + esc(name) + '">Explore</a>' +
+            (isAdmin
+              ? '<button class="icon-btn" data-edit-iface="' + esc(i.ifindex) + '" type="button" title="Edit interface" aria-label="Edit interface">' + editIcon + '</button>' +
+                '<button class="icon-btn" data-delete-iface="' + esc(i.ifindex) + '" type="button" title="Delete interface metadata" aria-label="Delete interface metadata">' + delIcon + '</button>'
+              : '') +
+            '</div></td></tr>';
+        }).join('') + '</tbody></table></div>'
+      : '<div class="card empty"><h3>No interface matches</h3><p>Try another ifIndex, name or description.</p></div>';
+    $$('[data-explore]', main).forEach((a) => a.addEventListener('click', () => {
+      state.exploreInterface = a.dataset.explore;
+    }));
+    $$('[data-edit-iface]', main).forEach((btn) => btn.addEventListener('click', () =>
+      ifaceModal(list.find((x) => String(x.ifindex) === btn.dataset.editIface))));
+    $$('[data-delete-iface]', main).forEach((btn) => btn.addEventListener('click', async () => {
+      const i = list.find((x) => String(x.ifindex) === btn.dataset.deleteIface);
+      if (!i) return;
+      if (!(await confirmModal('Delete interface metadata',
+        'Delete the name and description of ifIndex ' + i.ifindex + ' (' + ifaceName(i) + ')? ' +
+        'Traffic history is kept; if flows keep arriving, the interface returns as if' + i.ifindex + '.'))) return;
+      try {
+        await api('DELETE', '/api/interface-meta/' + encodeURIComponent(i.ifindex));
+        toast('Interface metadata deleted.', 'ok');
+        renderRoute();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+  }
+  async function ifaceModal(existing) {
+    const values = await openModal({
+      title: existing ? 'Edit interface' : 'Add interface',
+      sub: 'Manual name and description win over every automatic source and are never overwritten by the collector.',
+      fields: [
+        { name: 'ifindex', label: 'ifIndex', type: 'number', required: true, min: 1,
+          value: existing ? existing.ifindex : '',
+          hint: existing ? 'ifIndex is the key and cannot be changed here.' : 'The SNMP ifIndex reported in the flows.' },
+        { name: 'interface_name', label: 'Interface name', required: true,
+          value: existing ? ifaceName(existing) : '', placeholder: 'Port-channel2.1350' },
+        { name: 'description', label: 'Description', value: existing ? (existing.description || '') : '',
+          placeholder: 'Customer or uplink description' },
+        { name: 'router_name', label: 'Router', value: existing ? (existing.router_name || 'Cisco7606') : router },
+      ],
+      submitLabel: existing ? 'Save interface' : 'Add interface',
+    });
+    if (!values) return;
+    const payload = { ifindex: Number(values.ifindex), interface_name: values.interface_name,
+      description: values.description, router_name: values.router_name };
+    try {
+      if (existing) await api('PUT', '/api/interface-meta/' + encodeURIComponent(existing.ifindex), payload);
+      else await api('POST', '/api/interface-meta', payload);
+      toast(existing ? 'Interface saved.' : 'Interface added.', 'ok');
+      renderRoute();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+  const search = $('#iface-search', main);
+  search.addEventListener('input', () => { state.ifaceSearch = search.value; renderRows(); });
+  const addBtn = $('#iface-add', main);
+  if (addBtn) addBtn.addEventListener('click', () => ifaceModal(null));
+  renderRows();
 }
 
 /* ============================== daily usage ============================== */
@@ -2069,7 +2224,7 @@ async function viewDaily(main, seq) {
     '<label>From <input type="date" id="daily-from" value="' + esc(state.dailyFrom) + '" style="width:auto"></label>' +
     '<label>To <input type="date" id="daily-to" value="' + esc(state.dailyTo) + '" style="width:auto"></label>' +
     '<label>Granularity <select id="daily-gran" style="width:auto">' +
-    ['hour','day','month','year'].map(g=>'<option value="'+g+'"'+(state.dailyGran===g?' selected':'')+'>'+g[0].toUpperCase()+g.slice(1)+'ly</option>').join('') +
+    [['hour','Hourly'],['day','Daily'],['month','Monthly'],['year','Yearly']].map(([g,label])=>'<option value="'+g+'"'+(state.dailyGran===g?' selected':'')+'>'+label+'</option>').join('') +
     '</select></label>' +
     '<button class="btn btn-primary btn-sm" id="daily-apply" type="button">Apply</button>' +
     '<span class="spacer"></span>' +
@@ -3454,13 +3609,191 @@ async function viewProfile(main, seq) {
   });
 }
 
+
+
+/* ============================== devices ============================== */
+async function viewDevices(main, seq) {
+  setPage('Devices', 'Connected flow exporters — configured graphically, no config files');
+  main.innerHTML = loadingHtml('Loading devices…');
+  let devices;
+  try {
+    devices = await loadDevices();
+  } catch (err) {
+    if (seq !== state.renderSeq) return;
+    main.innerHTML = errorHtml(err, 'retry-btn');
+    const r = $('#retry-btn'); if (r) r.addEventListener('click', () => renderRoute());
+    return;
+  }
+  if (seq !== state.renderSeq) return;
+  const isAdmin = !state.user || state.user.role === 'admin';
+  const connected = devices.filter((d) => d.connected || d.status === 'connected').length;
+  main.innerHTML =
+    '<section class="card card-pad" style="margin-bottom:14px"><h3 style="margin-bottom:6px">Graphical configuration</h3>' +
+    '<p class="muted" style="margin:0">After install, add each exporter here: name, IP, capture directory and UDP port. ' +
+    'Point the device NetFlow v9 export at this server on that UDP port; interfaces appear automatically once flows arrive, ' +
+    'and dashboards can be assigned per device on the <a href="#/dashboards">Dashboards</a> page.</p></section>' +
+    '<div class="stat-cards">' +
+    kpi('Devices', String(devices.length), connected + ' connected') +
+    kpi('Interfaces', String(devices.reduce((s, d) => s + num(d.interfaces), 0)), 'across all devices') +
+    kpi('Device dashboards', String(devices.reduce((s, d) => s + num(d.dashboards), 0)), 'assigned to a device') +
+    '</div>' +
+    '<div class="toolbar"><span class="muted">' + devices.length + ' device' + (devices.length === 1 ? '' : 's') +
+    '</span><span class="spacer"></span>' +
+    (isAdmin ? '<button class="btn btn-primary" id="device-add" type="button">+ Add device</button>' : '') + '</div>' +
+    (devices.length
+      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Device</th><th>IP / hostname</th>' +
+        '<th>Status</th><th class="num">Interfaces</th><th class="num">Dashboards</th>' +
+        '<th>Capture directory</th><th class="num">UDP port</th><th></th></tr></thead><tbody>' +
+        devices.map((d) => {
+          const status = d.status || (d.connected ? 'connected' : 'configured');
+          return '<tr><td><span class="cell-main">' + esc(d.name) + '</span>' +
+            (d.description ? '<span class="cell-sub">' + esc(d.description) + '</span>' : '') + '</td>' +
+            '<td class="mono">' + esc(d.ip || '—') + '</td>' +
+            '<td><span class="badge ' + (status === 'connected' ? 'badge-ok' : status === 'disabled' ? 'badge-err' : 'badge-blue') + '">' + esc(status) + '</span></td>' +
+            '<td class="num">' + esc(fmtInt(d.interfaces || 0)) + '</td>' +
+            '<td class="num">' + esc(fmtInt(d.dashboards || 0)) + '</td>' +
+            '<td class="mono">' + esc(d.flow_dir || '—') + '</td>' +
+            '<td class="num">' + esc(d.udp_port || 9996) + '</td>' +
+            '<td><div class="row-actions">' +
+            '<a class="btn btn-secondary btn-sm" href="#/dashboards" data-device-dashboards="' + esc(d.name) + '">Dashboards</a>' +
+            (isAdmin
+              ? '<button class="icon-btn" data-edit-device="' + esc(d.id) + '" type="button" title="Edit device" aria-label="Edit device">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
+                '<button class="icon-btn" data-delete-device="' + esc(d.id) + '" type="button" title="Delete device" aria-label="Delete device">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>'
+              : '') +
+            '</div></td></tr>';
+        }).join('') + '</tbody></table></div>'
+      : '<div class="card empty"><h3>No devices yet</h3><p>Add your first flow exporter to start collecting.</p></div>');
+  async function deviceModal(existing) {
+    const values = await openModal({
+      title: existing ? 'Edit device' : 'Add device',
+      sub: 'Point the exporter NetFlow v9 export at this server on the UDP port below.',
+      fields: [
+        { name: 'name', label: 'Device name', required: true, value: existing ? existing.name : '',
+          placeholder: 'Cisco7606', hint: 'Dashboards and interfaces reference the device by this name.' },
+        { name: 'ip', label: 'IP / hostname', value: existing ? (existing.ip || '') : '', placeholder: '172.16.1.233' },
+        { name: 'flow_dir', label: 'Capture directory', value: existing ? (existing.flow_dir || '') : '/data/nfsen-ng/live/Cisco7606' },
+        { name: 'udp_port', label: 'UDP port', type: 'number', min: 1, max: 65535,
+          value: existing ? (existing.udp_port || 9996) : 9996 },
+        { name: 'description', label: 'Description', value: existing ? (existing.description || '') : '' },
+        { name: 'active', label: 'Active', type: 'checkbox',
+          value: existing ? (existing.active === true || num(existing.active) === 1) : true },
+      ],
+      submitLabel: existing ? 'Save device' : 'Add device',
+    });
+    if (!values) return;
+    const payload = { name: values.name, ip: values.ip, flow_dir: values.flow_dir,
+      udp_port: Number(values.udp_port) || 9996, description: values.description,
+      active: values.active ? 1 : 0 };
+    try {
+      if (existing) await api('PUT', '/api/devices/' + encodeURIComponent(existing.id), payload);
+      else await api('POST', '/api/devices', payload);
+      toast(existing ? 'Device saved.' : 'Device added.', 'ok');
+      renderRoute();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+  const addBtn = $('#device-add', main);
+  if (addBtn) addBtn.addEventListener('click', () => deviceModal(null));
+  $$('[data-edit-device]', main).forEach((btn) => btn.addEventListener('click', () =>
+    deviceModal(devices.find((x) => String(x.id) === btn.dataset.editDevice))));
+  $$('[data-delete-device]', main).forEach((btn) => btn.addEventListener('click', async () => {
+    const d = devices.find((x) => String(x.id) === btn.dataset.deleteDevice);
+    if (!d) return;
+    if (!(await confirmModal('Delete device',
+      'Delete device “' + d.name + '”? Its dashboards and traffic history are kept.'))) return;
+    try {
+      await api('DELETE', '/api/devices/' + encodeURIComponent(d.id));
+      toast('Device deleted.', 'ok');
+      renderRoute();
+    } catch (err) { toast(err.message, 'err'); }
+  }));
+  $$('[data-device-dashboards]', main).forEach((a) => a.addEventListener('click', () => {
+    state.dashDeviceFilter = a.dataset.deviceDashboards;
+  }));
+}
+
+/* ============================== API documentation ============================== */
+function viewDocs(main, seq) {
+  setPage('API Docs', 'HTTP API reference for integrations');
+  const origin = location.origin;
+  const ep = (method, path, desc, example, response) =>
+    '<section class="card card-pad" style="margin-bottom:14px">' +
+    '<h3><span class="badge ' + (method === 'GET' ? 'badge-ok' : 'badge-blue') + '">' + method + '</span> ' +
+    '<code>' + esc(path) + '</code></h3><p class="muted">' + esc(desc) + '</p>' +
+    (example ? '<pre class="code-block">' + esc(example) + '</pre>' : '') +
+    (response ? '<p class="muted"><strong>Response:</strong> ' + esc(response) + '</p>' : '') +
+    '</section>';
+  main.innerHTML =
+    '<section class="card card-pad" style="margin-bottom:14px"><h3>Authentication</h3>' +
+    '<p class="muted">Integration endpoints under <code>/api/v1/</code> accept an API key from the ' +
+    '<a href="#/keys">API Keys</a> page, sent as <code>Authorization: Bearer &lt;key&gt;</code> or ' +
+    '<code>X-API-Token: &lt;key&gt;</code>. Panel endpoints under <code>/api/</code> use the signed-in ' +
+    'session cookie. All responses are JSON; errors return <code>{"error": "..."}</code> with a matching HTTP status.</p>' +
+    '<pre class="code-block">curl -H "Authorization: Bearer YOUR_API_KEY" ' + esc(origin) + '/api/v1/interfaces</pre></section>' +
+    '<section class="card card-pad" style="margin-bottom:14px"><h3>Traffic direction</h3>' +
+    '<p class="muted">Per interface, <code>in_bytes</code> is traffic entering the router on that interface ' +
+    '(customer upload) and <code>out_bytes</code> is traffic leaving the router on that interface ' +
+    '(customer download). <code>upload_*</code> mirrors <code>in_*</code> and <code>download_*</code> mirrors ' +
+    '<code>out_*</code>. Device totals: <code>ingress_bps</code> is download into the device, ' +
+    '<code>egress_bps</code> is upload out of the device, and <code>combined_bps</code> is their sum (total bandwidth). ' +
+    'Speeds are exact bytes of the latest 3-minute bucket × 8 ÷ 180; byte totals are never rounded.</p></section>' +
+    ep('GET', '/api/v1/interfaces',
+      'All interfaces with ifIndex, name, description, status, current in/out speed, all-time received/sent bytes and last seen, plus device totals.',
+      'curl -H "Authorization: Bearer YOUR_API_KEY" ' + origin + '/api/v1/interfaces',
+      '{"interfaces": [{"ifindex": 58, "interface_name": "Port-channel2.1350", "description": "...", "in_bps": 0, "out_bps": 0, "in_bytes": 0, "out_bytes": 0}], "device": {...}}') +
+    ep('GET', '/api/v1/traffic/batch?from=YYYY-MM-DD&to=YYYY-MM-DD',
+      'Per-interface upload/download byte totals for a date range (daily aggregates, kept forever).',
+      'curl -H "Authorization: Bearer YOUR_API_KEY" "' + origin + '/api/v1/traffic/batch?from=2026-12-01&to=2026-12-26"',
+      '{"results": [{"interface": "...", "ifindex": 58, "upload_bytes": 0, "download_bytes": 0, "total_bytes": 0, "flows": 0}]}') +
+    ep('GET', '/api/interface-meta?q=text',
+      'Search interface metadata by ifIndex, name, description or router. Session auth.',
+      null, '{"interfaces": [...]}') +
+    ep('POST', '/api/interface-meta',
+      'Add interface metadata (admin). Body: {"ifindex": 58, "interface_name": "Port-channel2.1350", "description": "...", "router_name": "Cisco7606"}. Returns 409 if the ifIndex already exists.',
+      'curl -X POST -H "Content-Type: application/json" -b cookies.txt -d \'{"ifindex":58,"interface_name":"Port-channel2.1350","description":"Uplink"}\' ' + origin + '/api/interface-meta',
+      '{"ok": true, "ifindex": 58}') +
+    ep('PUT', '/api/interface-meta/{ifindex}',
+      'Edit the name/description of an existing ifIndex (admin). Manual values win over automatic sources and are never overwritten by the collector.',
+      null, '{"ok": true, "ifindex": 58}') +
+    ep('DELETE', '/api/interface-meta/{ifindex}',
+      'Delete interface metadata (admin). Traffic history is kept; an interface that keeps receiving flows returns as if{ifindex}.',
+      null, '{"ok": true}') +
+    ep('GET', '/api/devices',
+      'Connected/configured flow-exporter devices with interface and dashboard counts. Session auth.',
+      null, '{"devices": [{"id": 1, "name": "Cisco7606", "ip": "...", "status": "connected"}]}') +
+    ep('POST', '/api/devices',
+      'Add a device (admin). Body: {"name": "Cisco7606", "ip": "172.16.1.233", "flow_dir": "/data/nfsen-ng/live/Cisco7606", "udp_port": 9996, "description": "...", "active": 1}. PUT /api/devices/{id} edits, DELETE removes. Dashboards reference a device by name.',
+      null, '{"ok": true, "id": 1}') +
+    ep('GET', '/api/series?from=&to=&step=180&interface=',
+      'Time series points (bucket_ts, in/out bytes and bps). from/to accept epoch seconds or ISO dates; interface accepts a name or ifIndex. Session auth.',
+      null, '{"points": [...], "step": 180}') +
+    ep('GET', '/api/usage?granularity=hour|day|month|year&from=YYYY-MM-DD&to=YYYY-MM-DD',
+      'Usage breakdown rows per period and interface. Session auth.',
+      null, '{"granularity": "day", "rows": [{"period": "2026-12-26", "interface": "...", "in_bytes": 0, "out_bytes": 0}]}') +
+    ep('GET', '/api/top?stat=srcip|dstip|srcport|dstport|proto|srcas|dstas&limit=50',
+      'Top talkers from the latest capture files. Session auth.', null, '{"rows": [...], "summary": {...}}') +
+    ep('GET', '/api/flows?filter=proto tcp and dst port 443&limit=50',
+      'Raw flow records from the latest capture file, with an nfdump filter expression. Session auth.',
+      null, '{"rows": [...], "summary": {...}}') +
+    ep('GET', '/api/conversations?limit=25',
+      'Ranked source → destination conversations. Session auth.', null, '{"rows": [...], "summary": {...}}') +
+    ep('GET', '/api/health',
+      'Collector health: gap state, newest capture file age, disk usage and nfsen-traffic-api connectivity. No auth.',
+      'curl ' + origin + '/api/health', '{"ok": true, "gap": false, ...}') +
+    '<section class="card card-pad"><h3>Notes</h3><p class="muted">' +
+    'Buckets are collected every 3 minutes per interface. Raw buckets are kept 14 days, hourly aggregates 400 days ' +
+    'and daily aggregates forever, so old consumption is never deleted while the database stays light. ' +
+    'API keys are created, edited and deleted on the <a href="#/keys">API Keys</a> page; a new key is shown only once.</p></section>';
+}
+
 /* ============================== router ============================== */
 function parseRoute() {
   const hash = location.hash.replace(/^#\/?/, '');
   const parts = hash.split('/').filter(Boolean);
   if (!parts.length) return { route: 'dashboards', param: null };
   if (parts[0] === 'dashboard' && parts[1]) return { route: 'dashboard', param: decodeURIComponent(parts[1]) };
-  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'users', 'keys', 'profile', 'settings', 'health'];
+  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'devices', 'users', 'keys', 'docs', 'profile', 'settings', 'health'];
   return { route: known.includes(parts[0]) ? parts[0] : 'dashboards', param: null };
 }
 async function renderRoute(keepData) {
@@ -3489,6 +3822,8 @@ async function renderRoute(keepData) {
     else if (route === 'profile') await viewProfile(main, seq);
     else if (route === 'settings') await viewSettings(main, seq);
     else if (route === 'health') await viewHealth(main, seq);
+    else if (route === 'docs') viewDocs(main, seq);
+    else if (route === 'devices') await viewDevices(main, seq);
   } catch (err) {
     if (seq === state.renderSeq) main.innerHTML = errorHtml(err, null);
   }

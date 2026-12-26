@@ -334,6 +334,11 @@ def interfaces_env_names():
 def sync_interfaces(db):
     n = 0
     try:
+        manual = {int(r["ifindex"]) for r in db.all(
+            "SELECT ifindex FROM interfaces_meta WHERE manual=1")}
+    except Exception:
+        manual = set()
+    try:
         import pymysql
         c = pymysql.connect(host=os.environ.get("META_MYSQL_HOST", os.environ.get("MYSQL_HOST", "127.0.0.1")),
             user=os.environ.get("META_MYSQL_USER", os.environ.get("MYSQL_USER", "netflow_panel")),
@@ -344,11 +349,13 @@ def sync_interfaces(db):
             rows = cur.fetchall()
         c.close()
         for r in rows:
-            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+            if int(r["ifindex"]) in manual:
+                continue
+            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON DUPLICATE KEY UPDATE router_name=VALUES(router_name),
                     interface_name=VALUES(interface_name),description=VALUES(description),
                     updated_at=VALUES(updated_at)""" if not db.sqlite else
-                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET router_name=excluded.router_name,
                     interface_name=excluded.interface_name,description=excluded.description,
                     updated_at=excluded.updated_at""",
@@ -359,11 +366,13 @@ def sync_interfaces(db):
         pass
     try:
         for idx, d in interfaces_env_names().items():
-            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+            if idx in manual:
+                continue
+            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON DUPLICATE KEY UPDATE interface_name=VALUES(interface_name),
                     description=VALUES(description),updated_at=VALUES(updated_at)"""
                  if not db.sqlite else
-                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET
                     interface_name=excluded.interface_name,
                     description=excluded.description,updated_at=excluded.updated_at""",
@@ -372,8 +381,8 @@ def sync_interfaces(db):
     except Exception:
         pass
     for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
-        db.q("INSERT IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)" if not db.sqlite else
-             "INSERT OR IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)",
+        db.q("INSERT IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)" if not db.sqlite else
+             "INSERT OR IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)",
              (int(r["ifindex"]), "Cisco7606", f"if{r['ifindex']}", "", now()))
     if db.sqlite: db.conn.commit()
     return n
