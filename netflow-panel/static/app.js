@@ -1289,7 +1289,11 @@ async function renderPanelBody(panel, bodyEl) {
       await renderTopPanel(panel, bodyEl, colors);
       return;
     }
-    const iface = panel.interface || (state.interfaces[0] && ifaceName(state.interfaces[0])) || '';
+    let iface = panel.interface || '';
+    if (!iface || /^if\d+$/.test(iface)) {
+      const busiest = [...state.interfaces].sort((a,b)=>((b.in_bytes||0)+(b.out_bytes||0))-((a.in_bytes||0)+(a.out_bytes||0)))[0];
+      iface = busiest ? ifaceName(busiest) : iface;
+    }
     if (!iface) {
       bodyEl.innerHTML = '<div class="panel-empty">No interface selected. Edit this panel to choose one.</div>';
       return;
@@ -1425,8 +1429,9 @@ async function loadDashboards() {
   return state.dashboards;
 }
 function defaultPanels() {
-  const first = state.interfaces[0] ? ifaceName(state.interfaces[0]) : '';
-  const second = state.interfaces[1] ? ifaceName(state.interfaces[1]) : first;
+  const busiest = [...state.interfaces].sort((a,b)=>((b.in_bytes||0)+(b.out_bytes||0))-((a.in_bytes||0)+(a.out_bytes||0)))[0];
+  const first = busiest ? ifaceName(busiest) : '';
+  const second = first;
   return [
     { id: uid('panel'), type: 'timeseries', title: 'Traffic', interface: first, x: 0, y: 0, w: 8, h: 4 },
     { id: uid('panel'), type: 'gauge', title: 'Utilisation', interface: first, x: 8, y: 0, w: 4, h: 4 },
@@ -3287,6 +3292,26 @@ async function viewSettings(main, seq) {
   $$('[data-theme-choice]', main).forEach((btn) => btn.addEventListener('click', () => {
     if (document.documentElement.getAttribute('data-theme') !== btn.dataset.themeChoice) toggleTheme();
   }));
+}
+
+async function viewProfile(main, seq) {
+  setPage('Profile', 'Your account');
+  let me = state.user || {};
+  try { me = await apiGet('/api/me'); } catch (e) {}
+  if (seq !== state.renderSeq) return;
+  main.innerHTML = '<section class="card"><h3>' + esc(me.username || '') + '</h3>' +
+    '<p class="muted">Role: ' + esc(me.role || 'viewer') + '</p>' +
+    '<h4>Change password</h4>' +
+    '<label>Current password<input id="pw-cur" type="password" autocomplete="current-password"></label>' +
+    '<label>New password<input id="pw-new" type="password" autocomplete="new-password"></label>' +
+    '<button class="btn btn-primary" id="pw-save" type="button">Change password</button>' +
+    '<p id="pw-msg" class="muted"></p></section>';
+  $('#pw-save').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/me/password', { current_password: $('#pw-cur').value, new_password: $('#pw-new').value });
+      $('#pw-msg').textContent = 'Password changed.';
+    } catch (e) { $('#pw-msg').textContent = e.message; }
+  });
 }
 
 /* ============================== router ============================== */

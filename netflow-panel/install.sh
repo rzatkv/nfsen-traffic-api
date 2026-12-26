@@ -411,7 +411,7 @@ else
         fi
     }
     if [ -z "$DB_PASSWORD" ]; then
-        DB_PASSWORD="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 48)"
+        DB_PASSWORD="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d '"')"
         [ "${#DB_PASSWORD}" -eq 48 ] || die "Failed to generate database password."
         info "Generated a new database password (stored only in ${ENV_FILE})"
     elif [ "$DB_PASSWORD_FROM_ENV" -eq 1 ]; then
@@ -472,6 +472,18 @@ ENV_TMP="$(mktemp /etc/.netflow-panel.env.XXXXXX)" || die "Failed to create temp
     printf 'MYSQL_USER="%s"\n' "$DB_USER"
     printf 'MYSQL_PASSWORD="%s"\n' "$DB_PASSWORD"
     printf 'NFLOW_DIR="%s"\n' "$NFLOW_DIR"
+    # Import nfsen-traffic-api connection (root reads its env here;
+    # the panel service user cannot read that 600 root file live).
+    NFSEN_ENV="/etc/nfsen-traffic-api.env"
+    if [ -r "$NFSEN_ENV" ]; then
+        NFSEN_TOKEN="$(sed -n 's/^API_TOKEN=//p' "$NFSEN_ENV" | head -1 | tr -d '"')"
+        META_USER="$(sed -n 's/^MYSQL_USER=//p' "$NFSEN_ENV" | head -1 | tr -d '"')"
+        META_PASS="$(sed -n 's/^MYSQL_PASSWORD=//p' "$NFSEN_ENV" | head -1 | tr -d '"')"
+        [ -n "$NFSEN_TOKEN" ] && printf 'NFSEN_API_TOKEN="%s"\n' "$NFSEN_TOKEN"
+        [ -n "$META_USER" ] && printf 'META_MYSQL_USER="%s"\n' "$META_USER"
+        [ -n "$META_PASS" ] && printf 'META_MYSQL_PASSWORD="%s"\n' "$META_PASS"
+        printf 'META_MYSQL_HOST="127.0.0.1"\n'
+    fi
     printf 'NFDUMP_BIN="%s"\n' "$(env_value NFDUMP_BIN nfdump)"
     printf 'NETFLOW_DISK_WARN_PERCENT="%s"\n' "$(env_value NETFLOW_DISK_WARN_PERCENT 85)"
     printf 'NETFLOW_DISK_CRITICAL_PERCENT="%s"\n' "$(env_value NETFLOW_DISK_CRITICAL_PERCENT 92)"
@@ -480,7 +492,7 @@ ENV_TMP="$(mktemp /etc/.netflow-panel.env.XXXXXX)" || die "Failed to create temp
     for key in "${!EXISTING[@]}"; do
         case "$key" in
             NETFLOW_PORT|NETFLOW_DOMAIN|NETFLOW_ADMIN_USER|NETFLOW_ADMIN_PASSWORD|\
-            MYSQL_HOST|MYSQL_DB|MYSQL_USER|MYSQL_PASSWORD|NFLOW_DIR|NFDUMP_BIN|\
+            MYSQL_HOST|MYSQL_DB|MYSQL_USER|MYSQL_PASSWORD|NFLOW_DIR|NFDUMP_BIN|NFSEN_API_TOKEN|META_MYSQL_USER|META_MYSQL_PASSWORD|META_MYSQL_HOST|\
             NETFLOW_DISK_WARN_PERCENT|NETFLOW_DISK_CRITICAL_PERCENT|\
             NETFLOW_NFCAPD_STALE_MINUTES) ;;
             *) printf '%s="%s"\n' "$key" "${EXISTING[$key]}" ;;
