@@ -3643,16 +3643,16 @@ async function viewDevices(main, seq) {
     (devices.length
       ? '<div class="table-wrap"><table class="data"><thead><tr><th>Device</th><th>IP / hostname</th>' +
         '<th>Status</th><th class="num">Interfaces</th><th class="num">Dashboards</th>' +
-        '<th>Capture directory</th><th class="num">UDP port</th><th></th></tr></thead><tbody>' +
+        '<th class="num">UDP port</th><th></th></tr></thead><tbody>' +
         devices.map((d) => {
           const status = d.status || (d.connected ? 'connected' : 'configured');
           return '<tr><td><span class="cell-main">' + esc(d.name) + '</span>' +
             (d.description ? '<span class="cell-sub">' + esc(d.description) + '</span>' : '') + '</td>' +
-            '<td class="mono">' + esc(d.ip || '—') + '</td>' +
+            '<td><span class="mono">' + esc(d.ip || '—') + '</span>' +
+            (d.flow_dir ? '<span class="cell-sub mono">' + esc(d.flow_dir) + '</span>' : '') + '</td>' +
             '<td><span class="badge ' + (status === 'connected' ? 'badge-ok' : status === 'disabled' ? 'badge-err' : 'badge-blue') + '">' + esc(status) + '</span></td>' +
             '<td class="num">' + esc(fmtInt(d.interfaces || 0)) + '</td>' +
             '<td class="num">' + esc(fmtInt(d.dashboards || 0)) + '</td>' +
-            '<td class="mono">' + esc(d.flow_dir || '—') + '</td>' +
             '<td class="num">' + esc(d.udp_port || 9996) + '</td>' +
             '<td><div class="row-actions">' +
             '<a class="btn btn-secondary btn-sm" href="#/dashboards" data-device-dashboards="' + esc(d.name) + '">Dashboards</a>' +
