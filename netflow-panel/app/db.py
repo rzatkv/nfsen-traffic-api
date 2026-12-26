@@ -5,7 +5,7 @@ NETFLOW_DB=sqlite:/path (never used by the installer).
 Aggregates are compact: one row per interface per 3-minute bucket,
 rolled into hourly (kept 90d) and daily (kept forever) tables.
 """
-import hashlib, hmac, os, secrets, time
+import hashlib, hmac, os, secrets, threading, time
 
 DB_URL = os.environ.get("NETFLOW_DB", "mysql")
 SCHEMA = [
@@ -34,6 +34,15 @@ SCHEMA = [
  in_bytes BIGINT NOT NULL DEFAULT 0, out_bytes BIGINT NOT NULL DEFAULT 0,
  in_packets BIGINT NOT NULL DEFAULT 0, out_packets BIGINT NOT NULL DEFAULT 0,
  flows BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(day, ifindex))""",
+"""CREATE TABLE IF NOT EXISTS hourly(
+ hour_ts BIGINT NOT NULL, ifindex INT NOT NULL,
+ in_bytes BIGINT NOT NULL DEFAULT 0, out_bytes BIGINT NOT NULL DEFAULT 0,
+ in_packets BIGINT NOT NULL DEFAULT 0, out_packets BIGINT NOT NULL DEFAULT 0,
+ flows BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(hour_ts, ifindex))""",
+"""CREATE TABLE IF NOT EXISTS rollup_verified(
+ day DATE NOT NULL, ifindex INT NOT NULL,
+ in_bytes BIGINT NOT NULL DEFAULT 0, out_bytes BIGINT NOT NULL DEFAULT 0,
+ verified_at BIGINT NOT NULL, PRIMARY KEY(day, ifindex))""",
 """CREATE TABLE IF NOT EXISTS collected_files(
  filename VARCHAR(255) PRIMARY KEY, bucket_ts BIGINT NOT NULL, collected_at BIGINT NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS alerts(
@@ -55,30 +64,49 @@ def _sqlite_schema(sql):
 class DB:
     def __init__(self):
         self.sqlite = DB_URL.startswith("sqlite:")
+        self._lock = threading.RLock()
+        self.ph = "?" if self.sqlite else "%s"
+        self.conn = self._connect()
+    def _connect(self):
         if self.sqlite:
             import sqlite3
-            self.conn = sqlite3.connect(DB_URL[7:], check_same_thread=False)
-            self.conn.row_factory = sqlite3.Row
-            self.ph = "?"
-        else:
-            import pymysql
-            self.conn = pymysql.connect(
-                host=os.environ.get("MYSQL_HOST", "127.0.0.1"),
-                user=os.environ.get("MYSQL_USER", "netflow_panel"),
-                password=os.environ.get("MYSQL_PASSWORD", ""),
-                database=os.environ.get("MYSQL_DB", "netflow_panel"),
-                autocommit=True, cursorclass=pymysql.cursors.DictCursor)
-            self.ph = "%s"
+            conn = sqlite3.connect(DB_URL[7:], check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            return conn
+        import pymysql
+        return pymysql.connect(
+            host=os.environ.get("MYSQL_HOST", "127.0.0.1"),
+            user=os.environ.get("MYSQL_USER", "netflow_panel"),
+            password=os.environ.get("MYSQL_PASSWORD", ""),
+            database=os.environ.get("MYSQL_DB", "netflow_panel"),
+            autocommit=True, cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=10, read_timeout=30, write_timeout=30)
+    def _reconnect(self):
+        try: self.conn.close()
+        except Exception: pass
+        self.conn = self._connect()
     def q(self, sql, args=()):
         sql = sql.replace("?", self.ph)
-        cur = self.conn.cursor()
-        cur.execute(sql, args)
-        return cur
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    if not self.sqlite:
+                        self.conn.ping(reconnect=True)
+                    cur = self.conn.cursor()
+                    cur.execute(sql, args)
+                    return cur
+                except Exception as e:
+                    if self.sqlite or attempt == 1: raise
+                    name = type(e).__name__
+                    if name not in ("InterfaceError", "OperationalError"): raise
+                    self._reconnect()
     def one(self, sql, args=()):
-        r = self.q(sql, args).fetchone()
-        return dict(r) if r else None
+        with self._lock:
+            r = self.q(sql, args).fetchone()
+            return dict(r) if r else None
     def all(self, sql, args=()):
-        return [dict(r) for r in self.q(sql, args).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self.q(sql, args).fetchall()]
     def init(self):
         for s in SCHEMA:
             self.q(_sqlite_schema(s) if self.sqlite else s)
