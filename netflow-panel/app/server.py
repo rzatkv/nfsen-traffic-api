@@ -409,7 +409,7 @@ class H(BaseHTTPRequestHandler):
 
     def nfdump_query(self, path, qv):
         from .collector import find_files
-        files = find_files()[-10:]
+        files = find_files()[-1:] if path=="/api/flows" else find_files()[-2:]
         if not files:
             return self.send_json({"rows":[], "summary":{"files":0}, "note":"no capture files"})
         limit = min(1000, max(1, int(qv("limit","50") or 50)))
@@ -431,37 +431,42 @@ class H(BaseHTTPRequestHandler):
         merged = {}
         raw_rows = []
         errors = []
-        for f in files:
-            if path == "/api/flows":
-                cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-o","csv","-n",str(limit)]
-                if filt: cmd.append(filt)
-            else:
-                cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-A",agg,"-o","csv","-n",str(limit)]
-            try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            except Exception as e:
-                errors.append(str(e)); continue
-            if r.returncode != 0:
-                errors.append((r.stderr or "nfdump failed")[:200]); continue
-            for row in parse_flow_csv(r.stdout):
+        def _scan(f):
                 if path == "/api/flows":
-                    raw_rows.append(row); continue
-                if path == "/api/conversations":
-                    key = (row["src"], row["dst"])
-                elif agg == "srcip": key = row["src"]
-                elif agg == "dstip": key = row["dst"]
-                elif agg == "srcport": key = row["srcport"]
-                elif agg == "dstport": key = row["dstport"]
-                elif agg == "proto": key = row["proto"]
-                elif agg == "srcas": key = row["srcas"]
-                else: key = row["dstas"]
-                if key in ("", ("","")): continue
-                m = merged.setdefault(key, {"key": key if isinstance(key,str) else key[0],
-                    "src": row["src"], "dst": row["dst"], "srcport": row["srcport"],
-                    "dstport": row["dstport"], "proto": row["proto"], "ts": row["ts"],
-                    "bytes":0, "packets":0, "flows":0})
-                m["bytes"] += row["bytes"]; m["packets"] += row["packets"]
-                m["flows"] += row["flows"]
+                    cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-o","csv","-c",str(limit)]
+                    if filt: cmd.append(filt)
+                else:
+                    cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-A",agg,"-o","csv","-n",str(limit)]
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                except Exception as e:
+                    return [],str(e)
+                if r.returncode != 0:
+                    return [],(r.stderr or "nfdump failed")[:200]
+                return parse_flow_csv(r.stdout),None
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(files)) as ex:
+            for parsed,err in ex.map(_scan, files):
+                if err: errors.append(err); continue
+                for row in parsed:
+                    if path == "/api/flows":
+                        raw_rows.append(row); continue
+                    if path == "/api/conversations":
+                        key = (row["src"], row["dst"])
+                    elif agg == "srcip": key = row["src"]
+                    elif agg == "dstip": key = row["dst"]
+                    elif agg == "srcport": key = row["srcport"]
+                    elif agg == "dstport": key = row["dstport"]
+                    elif agg == "proto": key = row["proto"]
+                    elif agg == "srcas": key = row["srcas"]
+                    else: key = row["dstas"]
+                    if key in ("", ("","")): continue
+                    m = merged.setdefault(key, {"key": key if isinstance(key,str) else key[0],
+                        "src": row["src"], "dst": row["dst"], "srcport": row["srcport"],
+                        "dstport": row["dstport"], "proto": row["proto"], "ts": row["ts"],
+                        "bytes":0, "packets":0, "flows":0})
+                    m["bytes"] += row["bytes"]; m["packets"] += row["packets"]
+                    m["flows"] += row["flows"]
         rows = raw_rows if path == "/api/flows" else list(merged.values())
         rows.sort(key=lambda x:-x["bytes"])
         rows = rows[:limit]
