@@ -1325,9 +1325,9 @@ async function renderPanelBody(panel, bodyEl) {
     if (panel.type === 'timeseries') {
       const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
       const series = isDevice ? [
-        { label: 'Total device (in + out)', color: colors.down, data: totalRate, fill: true },
-        { label: 'Ingress (all interfaces)', color: colors.up, data: inRate, fill: false },
-        { label: 'Egress (all interfaces)', color: '#f59e0b', data: outRate, fill: false },
+        { label: 'Download — into device', color: colors.down, data: inRate, fill: true },
+        { label: 'Upload — out of device', color: colors.up, data: outRate, fill: true },
+        { label: 'Total bandwidth (download + upload)', color: '#f59e0b', data: totalRate, fill: false },
       ] : [
         { label: 'Download', color: colors.down, data: outRate, fill: true },
         { label: 'Upload', color: colors.up, data: inRate, fill: true },
@@ -1340,18 +1340,18 @@ async function renderPanelBody(panel, bodyEl) {
       const peakTotal = Math.max(...totalRate.map((d) => d.v));
       const totalVol = points.reduce((s2, p) => s2 + p.in_bytes + p.out_bytes, 0);
       bodyEl.innerHTML = '<div class="stat-split">' +
-        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.down) + '"></span>Total device (in + out)</div>' +
-        '<div class="stat-value">' + esc(fmtBps(liveIn + liveOut)) + '</div>' +
-        '<div class="stat-sub">Ingress ' + esc(fmtBps(liveIn)) + ' · Egress ' + esc(fmtBps(liveOut)) + ' · all interfaces</div>' +
+        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.down) + '"></span>Download — into device</div>' +
+        '<div class="stat-value">' + esc(fmtBps(liveIn)) + '</div>' +
+        '<div class="stat-sub">Total bandwidth ' + esc(fmtBps(liveIn + liveOut)) + ' · peak total ' + esc(fmtBps(peakTotal)) + '</div>' +
         '<canvas class="spark spark-down" aria-hidden="true"></canvas></div>' +
-        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.up) + '"></span>Peak total</div>' +
-        '<div class="stat-value">' + esc(fmtBps(peakTotal)) + '</div>' +
-        '<div class="stat-sub">Volume in range ' + esc(fmtBytes(totalVol)) + '</div>' +
+        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.up) + '"></span>Upload — out of device</div>' +
+        '<div class="stat-value">' + esc(fmtBps(liveOut)) + '</div>' +
+        '<div class="stat-sub">All interfaces · volume in range ' + esc(fmtBytes(totalVol)) + '</div>' +
         '<canvas class="spark spark-up" aria-hidden="true"></canvas></div></div>';
       requestAnimationFrame(() => {
         const sd = $('canvas.spark-down', bodyEl), su = $('canvas.spark-up', bodyEl);
-        if (sd && sd.isConnected) drawSparkline(sd, totalRate, colors.down);
-        if (su && su.isConnected) drawSparkline(su, totalRate, colors.up);
+        if (sd && sd.isConnected) drawSparkline(sd, inRate, colors.down);
+        if (su && su.isConnected) drawSparkline(su, outRate, colors.up);
       });
     } else if (panel.type === 'stat') {
       const lastIn = liveIn;
@@ -1379,8 +1379,8 @@ async function renderPanelBody(panel, bodyEl) {
       const liveTotal = liveIn + liveOut;
       bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Total device speed gauge"></canvas>' +
         '<div class="gauge-value">' + esc(fmtBps(liveTotal)) + '</div>' +
-        '<div class="gauge-sub">Total device (in + out), all interfaces · Ingress ' + esc(fmtBps(liveIn)) +
-        ' · Egress ' + esc(fmtBps(liveOut)) + ' · peak in range ' + esc(fmtBps(peakTotal)) + '</div></div>';
+        '<div class="gauge-sub">Total bandwidth (download + upload), all interfaces · Download ' + esc(fmtBps(liveIn)) +
+        ' · Upload ' + esc(fmtBps(liveOut)) + ' · peak total ' + esc(fmtBps(peakTotal)) + '</div></div>';
       const canvas = $('canvas', bodyEl);
       requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, (liveTotal / peakTotal) * 100, true); });
     } else if (panel.type === 'gauge') {
@@ -1661,13 +1661,13 @@ async function viewDashboard(main, seq, id, keepData) {
   const combined = dev.combined_bps != null ? num(dev.combined_bps) : ingress + egress;
   const deviceStrip =
     '<section class="card card-pad device-card"><div class="device-head">' +
-    '<div><h3>Total device speed</h3><p class="muted">Total = ingress + egress over all interfaces, latest 3-minute bucket. ' +
-    'The same flows enter and leave the device, so ingress and egress are equal; one-way throughput (nfsen-ng total) is half of the combined total.</p></div>' +
-    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total (in + out)</div>' +
-     '<div class="stat-value">' + esc(fmtBps(combined)) + '</div>' +
-     '<div class="stat-sub">in ' + esc(fmtBps(ingress)) + ' · out ' + esc(fmtBps(egress)) + '</div></div>' +
-    '<div class="stat-dir stat-up"><div class="stat-dir-label">Throughput (one-way)</div>' +
-    '<div class="stat-value">' + esc(fmtBps(throughput)) + '</div></div></div></div></section>';
+    '<div><h3>Total device speed</h3><p class="muted">Download = traffic entering the device, Upload = traffic leaving the device (all interfaces, latest 3-minute bucket). Total bandwidth is download + upload.</p></div>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download — into device</div>' +
+     '<div class="stat-value">' + esc(fmtBps(ingress)) + '</div>' +
+     '<div class="stat-sub">Upload — out of device ' + esc(fmtBps(egress)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Total bandwidth</div>' +
+    '<div class="stat-value">' + esc(fmtBps(combined)) + '</div>' +
+    '<div class="stat-sub">download + upload</div></div></div></div></section>';
   main.innerHTML = rangeToolbarHtml(extra) + deviceStrip +
     (d.panels.length
       ? '<div class="dash-grid" id="dash-grid"></div>'
@@ -2023,11 +2023,12 @@ async function viewInterfaces(main, seq) {
     '<section class="card card-pad device-card"><div class="device-head">' +
     '<div><h3>' + esc(router) + '</h3><p class="muted">Flow exporter · ' + list.length +
     ' interfaces · ' + up + ' up · ' + (list.length - up) + ' down</p></div>' +
-    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total (in + out)</div>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download — into device</div>' +
+    '<div class="stat-value">' + esc(fmtBps(ingressBps)) + '</div>' +
+    '<div class="stat-sub">Upload — out of device ' + esc(fmtBps(egressBps)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Total bandwidth</div>' +
     '<div class="stat-value">' + esc(fmtBps(combinedBps)) + '</div>' +
-    '<div class="stat-sub">in ' + esc(fmtBps(ingressBps)) + ' · out ' + esc(fmtBps(egressBps)) + '</div></div>' +
-    '<div class="stat-dir stat-up"><div class="stat-dir-label">Throughput (one-way)</div>' +
-    '<div class="stat-value">' + esc(fmtBps(throughputBps)) + '</div></div></div></div></section>' +
+    '<div class="stat-sub">download + upload</div></div></div></div></section>' +
     '<div class="stat-cards">' +
     kpi('Interfaces', String(list.length), up + ' up · ' + (list.length - up) + ' down') +
     kpi('Total received', fmtBytes(list.reduce((s, i) => s + num(i.in_bytes), 0)), 'all interfaces, all time') +
