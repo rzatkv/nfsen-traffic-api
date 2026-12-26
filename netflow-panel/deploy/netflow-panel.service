@@ -9,6 +9,7 @@ Type=simple
 User=netflow
 Group=netflow
 WorkingDirectory=/opt/netflow-panel
+Environment=PYTHONPATH=/opt/netflow-panel/vendor
 EnvironmentFile=/etc/netflow-panel.env
 ExecStart=/usr/bin/python3 -m app.server
 Restart=on-failure

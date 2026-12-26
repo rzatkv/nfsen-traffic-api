@@ -183,7 +183,7 @@ have_python3() {
 have_mysql()  { command -v mysql >/dev/null 2>&1 && { command -v mysqld >/dev/null 2>&1 || command -v mariadbd >/dev/null 2>&1; }; }
 have_nginx()  { command -v nginx >/dev/null 2>&1; }
 have_nfdump() { command -v nfdump >/dev/null 2>&1 && command -v nfcapd >/dev/null 2>&1; }
-have_pymysql(){ have_python3 && python3 -c 'import pymysql' >/dev/null 2>&1; }
+have_pymysql(){ have_python3 && { python3 -c 'import pymysql' >/dev/null 2>&1 || PYTHONPATH="${SCRIPT_DIR}/vendor" python3 -c 'import pymysql' >/dev/null 2>&1; }; }
 have_curl()   { command -v curl >/dev/null 2>&1; }
 
 MISSING_PKGS=()
@@ -201,14 +201,30 @@ check_component "python3 (>=3.9)" have_python3 python3
 check_component "MySQL server"    have_mysql   mysql-server
 check_component "nginx"           have_nginx   nginx
 check_component "nfdump/nfcapd"   have_nfdump  nfdump
-check_component "PyMySQL"         have_pymysql python3-pymysql
+check_component "PyMySQL (bundled vendor/)" have_pymysql python3-pymysql
 check_component "curl"            have_curl    curl
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
     step "Installing missing packages: ${MISSING_PKGS[*]} (output in log)"
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update >>"$INSTALL_LOG" 2>&1 || die "apt-get update failed."
-    if ! apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}" >>"$INSTALL_LOG" 2>&1; then
+    # Iran/sanctions friendly: short timeouts, then Iran mirrors fallback.
+    APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1"
+    if ! apt-get $APT_OPTS update >>"$INSTALL_LOG" 2>&1; then
+        warn "Default apt sources unreachable - trying Iran mirrors"
+        CODENAME="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+        for MIRROR in https://mirror.arvancloud.ir/ubuntu https://ubuntu.shatel.ir/ubuntu https://mirror.aminidc.com/ubuntu; do
+            [ -n "$CODENAME" ] || break
+            printf 'deb %s %s main universe\ndeb %s %s-updates main universe\ndeb %s %s-security main universe\n' \
+                "$MIRROR" "$CODENAME" "$MIRROR" "$CODENAME" "$MIRROR" "$CODENAME" > /tmp/netflow-iran-mirror.list
+            if apt-get $APT_OPTS -o Dir::Etc::sourcelist=/tmp/netflow-iran-mirror.list -o Dir::Etc::sourceparts=- update >>"$INSTALL_LOG" 2>&1; then
+                export APT_MIRROR_OPTS="-o Dir::Etc::sourcelist=/tmp/netflow-iran-mirror.list -o Dir::Etc::sourceparts=-"
+                ok "Using Iran apt mirror: $MIRROR"
+                break
+            fi
+        done
+    fi
+    apt-get ${APT_OPTS} ${APT_MIRROR_OPTS:-} update >>"$INSTALL_LOG" 2>&1 || die "apt-get update failed (default sources and Iran mirrors unreachable)."
+    if ! apt-get ${APT_OPTS:-} ${APT_MIRROR_OPTS:-} install -y --no-install-recommends "${MISSING_PKGS[@]}" >>"$INSTALL_LOG" 2>&1; then
         # Debian ships MariaDB as the default MySQL; retry with the
         # distribution default server package if mysql-server failed.
         RETRY_PKGS=()
@@ -222,7 +238,7 @@ if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
         done
         if [ "$swapped" -eq 1 ]; then
             warn "mysql-server unavailable - retrying with default-mysql-server"
-            apt-get install -y --no-install-recommends "${RETRY_PKGS[@]}" >>"$INSTALL_LOG" 2>&1 \
+            apt-get ${APT_OPTS:-} ${APT_MIRROR_OPTS:-} install -y --no-install-recommends "${RETRY_PKGS[@]}" >>"$INSTALL_LOG" 2>&1 \
                 || die "Package installation failed."
         else
             die "Package installation failed."
@@ -505,6 +521,7 @@ Type=simple
 User=netflow
 Group=netflow
 WorkingDirectory=/opt/netflow-panel
+Environment=PYTHONPATH=/opt/netflow-panel/vendor
 EnvironmentFile=/etc/netflow-panel.env
 ExecStart=/usr/bin/python3 -m app.server
 Restart=on-failure
@@ -537,6 +554,7 @@ Type=oneshot
 User=netflow
 Group=netflow
 WorkingDirectory=/opt/netflow-panel
+Environment=PYTHONPATH=/opt/netflow-panel/vendor
 EnvironmentFile=/etc/netflow-panel.env
 ExecStart=/usr/bin/python3 -m app.collector
 TimeoutStartSec=600
