@@ -1,0 +1,345 @@
+"""NetFlow Panel server — Python stdlib HTTP, MySQL, AJAX JSON API.
+Light: no framework. Serves static/ + /api/* + FlowDS-compatible
+/api/v1/interfaces and /api/v1/traffic/batch (API-key auth)."""
+import json, os, re, secrets, subprocess, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+from urllib.parse import urlparse, parse_qs
+from .db import DB, hash_password, check_password, sha256, now
+from .collector import health
+
+STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
+db = None
+
+def interfaces():
+    # netflow_meta.interfaces when reachable, else distinct ifindex seen
+    try:
+        import pymysql
+        c = pymysql.connect(host=os.environ.get("MYSQL_HOST", "127.0.0.1"),
+            user=os.environ.get("MYSQL_USER", "netflow_panel"),
+            password=os.environ.get("MYSQL_PASSWORD", ""),
+            database="netflow_meta", cursorclass=pymysql.cursors.DictCursor)
+        with c.cursor() as cur:
+            cur.execute("SELECT router_name,ifindex,ifname,description FROM interfaces ORDER BY ifindex")
+            rows = cur.fetchall()
+        c.close()
+        return [{"router_name": r["router_name"], "ifindex": r["ifindex"],
+                 "interface_name": r["ifname"], "description": r["description"] or ""} for r in rows]
+    except Exception:
+        return [{"router_name": "Cisco7606", "ifindex": r["ifindex"],
+                 "interface_name": f"if{r['ifindex']}", "description": ""}
+                for r in db.all("SELECT DISTINCT ifindex FROM daily ORDER BY ifindex")]
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send_json(self, obj, code=200, cookie=None):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if cookie: self.send_header("Set-Cookie", cookie)
+        self.end_headers(); self.wfile.write(body)
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        try: return json.loads(self.rfile.read(n) or b"{}")
+        except Exception: return {}
+    def user(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        if "nf_session" not in c: return None
+        s = db.one("SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?",
+                   (sha256(c["nf_session"].value), now()))
+        return db.one("SELECT id,username,role FROM users WHERE id=? AND active=1",
+                      (s["user_id"],)) if s else None
+    def api_key_ok(self, scope="read"):
+        tok = (self.headers.get("Authorization", "").replace("Bearer ", "")
+               or self.headers.get("X-API-Token", ""))
+        if not tok: return False
+        k = db.one("SELECT * FROM api_keys WHERE key_hash=? AND active=1", (sha256(tok),))
+        if not k or scope not in (k["scopes"] or ""): return False
+        db.q("UPDATE api_keys SET last_used_at=? WHERE id=?", (now(), k["id"]))
+        if db.sqlite: db.conn.commit()
+        return True
+    def require(self, admin=False):
+        u = self.user()
+        if not u: self.send_json({"error": "unauthorized"}, 401); return None
+        if admin and u["role"] != "admin":
+            self.send_json({"error": "admin only"}, 403); return None
+        return u
+
+    def do_GET(self): self.route("GET")
+    def do_POST(self): self.route("POST")
+    def do_PUT(self): self.route("PUT")
+    def do_DELETE(self): self.route("DELETE")
+
+    def route(self, method):
+        p = urlparse(self.path); path, q = p.path, parse_qs(p.query)
+        def qv(k, d=""): return q.get(k, [d])[0]
+        if path == "/" or path.startswith("/static/"):
+            name = "index.html" if path == "/" else path[8:]
+            fp = os.path.normpath(os.path.join(STATIC, name))
+            if not fp.startswith(os.path.normpath(STATIC)) or not os.path.isfile(fp):
+                return self.send_json({"error": "not found"}, 404)
+            data = open(fp, "rb").read()
+            ct = {"html": "text/html", "css": "text/css", "js": "text/javascript"}.get(
+                fp.rsplit(".", 1)[-1], "application/octet-stream")
+            self.send_response(200); self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(data))); self.end_headers()
+            return self.wfile.write(data)
+        if path == "/api/health" or path == "/health":
+            return self.send_json(health(db))
+        if path == "/api/auth/login" and method == "POST":
+            b = self.body()
+            u = db.one("SELECT * FROM users WHERE username=? AND active=1", (b.get("username", ""),))
+            if not u or not check_password(b.get("password", ""), u["password_hash"]):
+                return self.send_json({"error": "invalid credentials"}, 401)
+            tok = secrets.token_urlsafe(32)
+            db.q("INSERT INTO sessions VALUES (?,?,?)", (sha256(tok), u["id"], now() + 7 * 86400))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"username": u["username"], "role": u["role"]},
+                cookie=f"nf_session={tok}; HttpOnly; Path=/; SameSite=Lax; Max-Age={7*86400}")
+        if path == "/api/auth/logout":
+            return self.send_json({"ok": True}, cookie="nf_session=; Path=/; Max-Age=0")
+        # FlowDS-compatible API (key auth)
+        if path == "/api/v1/interfaces":
+            if not (self.api_key_ok() or self.user()):
+                return self.send_json({"error": "unauthorized"}, 401)
+            return self.send_json({"interfaces": interfaces()})
+        if path in ("/api/v1/traffic/batch", "/api/v1/traffic"):
+            if not (self.api_key_ok() or self.user()):
+                return self.send_json({"error": "unauthorized"}, 401)
+            frm, to = qv("from", "1970-01-01"), qv("to", "2999-01-01")
+            rows = db.all("""SELECT ifindex,SUM(in_bytes) ub,SUM(out_bytes) db_,SUM(flows) fl
+                             FROM daily WHERE day BETWEEN ? AND ? GROUP BY ifindex""", (frm, to))
+            names = {i["ifindex"]: i["interface_name"] for i in interfaces()}
+            return self.send_json({"results": [
+                {"interface": names.get(r["ifindex"], f"if{r['ifindex']}"), "ifindex": r["ifindex"],
+                 "upload_bytes": int(r["ub"] or 0), "download_bytes": int(r["db_"] or 0),
+                 "total_bytes": int((r["ub"] or 0) + (r["db_"] or 0)), "flows": int(r["fl"] or 0)}
+                for r in rows]})
+        u = self.require()
+        if not u: return
+        if path == "/api/me": return self.send_json(u)
+        if path == "/api/interfaces": return self.send_json({"interfaces": interfaces()})
+        if path == "/api/alerts":
+            return self.send_json({"alerts": db.all(
+                "SELECT * FROM alerts ORDER BY started_at DESC LIMIT 50")})
+        if path == "/api/series":
+            frm, to = int(qv("from", now() - 86400)), int(qv("to", now()))
+            step = max(180, int(qv("step", 180)))
+            ifx = qv("interface")
+            sql = """SELECT (bucket_ts/?)*? ts, SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
+                     SUM(in_packets) in_packets, SUM(out_packets) out_packets, SUM(flows) flows
+                     FROM buckets WHERE bucket_ts BETWEEN ? AND ?"""
+            args = [step, step, frm, to]
+            if ifx: sql += " AND ifindex=?"; args.append(int(ifx))
+            sql += " GROUP BY ts ORDER BY ts"
+            return self.send_json({"points": db.all(sql, args)})
+        if path == "/api/daily":
+            rows = db.all("""SELECT day date,ifindex,in_bytes,out_bytes,
+                             in_bytes+out_bytes total_bytes,flows FROM daily
+                             WHERE day BETWEEN ? AND ? ORDER BY day,ifindex""",
+                          (qv("from", "1970-01-01"), qv("to", "2999-01-01")))
+            names = {i["ifindex"]: i["interface_name"] for i in interfaces()}
+            for r in rows: r["interface"] = names.get(r["ifindex"], f"if{r['ifindex']}")
+            return self.send_json({"rows": rows})
+        if path == "/api/usage":
+            gran = qv("granularity", "day")
+            if gran == "hour":
+                rows = db.all("""SELECT strftime('%Y-%m-%d %H:00',bucket_ts,'unixepoch') period,ifindex,
+                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
+                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
+                    FROM buckets GROUP BY period,ifindex ORDER BY period,ifindex"""
+                    if db.sqlite else
+                    """SELECT DATE_FORMAT(FROM_UNIXTIME(bucket_ts),'%Y-%m-%d %H:00') period,ifindex,
+                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
+                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
+                    FROM buckets GROUP BY period,ifindex ORDER BY period,ifindex""")
+            else:
+                fmt = {"day":"%Y-%m-%d","month":"%Y-%m","year":"%Y"}.get(gran,"%Y-%m-%d")
+                rows = db.all(f"""SELECT DATE_FORMAT(day,'{fmt}') period,ifindex,
+                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
+                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
+                    FROM daily WHERE day BETWEEN ? AND ? GROUP BY period,ifindex ORDER BY period,ifindex"""
+                    if not db.sqlite else
+                    f"""SELECT strftime('{fmt}',day) period,ifindex,
+                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
+                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
+                    FROM daily WHERE day BETWEEN ? AND ? GROUP BY period,ifindex ORDER BY period,ifindex""",
+                    (qv("from","1970-01-01"), qv("to","2999-01-01")))
+            names = {i["ifindex"]: i["interface_name"] for i in interfaces()}
+            for r in rows:
+                r["interface"] = names.get(r["ifindex"], f"if{r['ifindex']}")
+                r["date"] = r["period"]
+            return self.send_json({"granularity": gran, "rows": rows})
+        if path in ("/api/top","/api/flows","/api/conversations"):
+            return self.nfdump_query(path, qv)
+        if path == "/api/sources":
+            h = health(db)
+            return self.send_json({"sources":[{"name":os.environ.get("ROUTER_NAME","Cisco7606"),
+                "files":h["files"],"newest_age_seconds":h["newest_file_age_seconds"],
+                "disk_percent":h["disk_percent"],"gap":h["gap"]}]})
+        if path == "/api/settings":
+            return self.send_json({"collector_interval_seconds":180,"bucket_retention_days":14,
+                "daily_retention":"forever","gap_threshold_seconds":600,
+                "disk_warning_percent":80,"nflow_dir":os.environ.get("NFLOW_DIR","/data/nfsen-ng/live/Cisco7606")})
+        if path.startswith("/api/filters") or path.startswith("/api/alert-rules"):
+            return self.crud_simple(method, path, u)
+        if path.startswith("/api/dashboards"):
+            return self.crud_dashboards(method, path, u)
+        if path.startswith("/api/users"):
+            if not self.require(admin=True): return
+            return self.crud_users(method, path)
+        if path.startswith("/api/keys"):
+            if not self.require(admin=True): return
+            return self.crud_keys(method, path)
+        return self.send_json({"error": "not found"}, 404)
+
+    def nfdump_query(self, path, qv):
+        from .collector import find_files, NFLOW_DIR
+        files = find_files()[-20:]
+        if not files:
+            return self.send_json({"rows":[], "summary":{"files":0}, "note":"no capture files"})
+        limit = min(1000, max(1, int(qv("limit","50"))))
+        stat = qv("stat","srcip")
+        agg = {"srcip":"srcip","dstip":"dstip","srcport":"srcport","dstport":"dstport",
+               "proto":"proto","srcas":"srcas","dstas":"dstas"}.get(stat,"srcip")
+        if path == "/api/conversations": agg = "srcip,dstip"
+        cmd = ["nfdump","-R",files[0]+":"+files[-1],"-A",agg,"-o","csv","-q","-n",str(limit)]
+        filt = qv("filter","")
+        if path == "/api/flows":
+            cmd = ["nfdump","-R",files[0]+":"+files[-1],"-o","csv","-q","-n",str(limit)]
+            if filt:
+                if not re.fullmatch(r"[A-Za-z0-9 ._:/()<>!=+-]+", filt):
+                    return self.send_json({"error":"invalid filter"},400)
+                cmd.append(filt)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            return self.send_json({"error":str(e)},500)
+        lines=[l for l in r.stdout.splitlines() if l.strip()]
+        rows=[]
+        if lines:
+            hdr=[h.strip().lower() for h in lines[0].split(",")]
+            for line in lines[1:limit+1]:
+                parts=line.split(",")
+                d=dict(zip(hdr,parts))
+                rows.append({"key":d.get(agg.split(",")[0],parts[0] if parts else ""),
+                    "src":d.get("srcip",""),"dst":d.get("dstip",""),
+                    "srcport":d.get("srcport",""),"dstport":d.get("dstport",""),
+                    "proto":d.get("proto",""),"ts":d.get("ts",""),
+                    "bytes":int(float(d.get("bytes",0) or 0)),
+                    "packets":int(float(d.get("packets",0) or 0)),
+                    "flows":int(float(d.get("flows",1) or 1))})
+        rows.sort(key=lambda x:-x["bytes"])
+        return self.send_json({"rows":rows,"summary":{"files":len(files),
+            "total_bytes":sum(r["bytes"] for r in rows)}})
+
+    def crud_simple(self, method, path, u):
+        table = "saved_filters" if path.startswith("/api/filters") else "alert_rules"
+        parts=path.split("/")
+        if method=="GET":
+            return self.send_json({"rows":db.all(f"SELECT * FROM {table} ORDER BY id")})
+        b=self.body()
+        if method=="POST":
+            if table=="saved_filters":
+                cur=db.q("INSERT INTO saved_filters(user_id,name,expression) VALUES (?,?,?)",
+                         (u["id"],b.get("name","filter"),b.get("expression","")))
+            else:
+                cur=db.q("INSERT INTO alert_rules(name,metric,threshold,cooldown_min,active) VALUES (?,?,?,?,?)",
+                         (b.get("name","rule"),b.get("metric","bytes"),int(b.get("threshold",0)),
+                          int(b.get("cooldown_min",15)),int(b.get("active",1))))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"id":cur.lastrowid},201)
+        rid=int(parts[3])
+        if method=="DELETE": db.q(f"DELETE FROM {table} WHERE id=?",(rid,))
+        elif method=="PUT" and table=="saved_filters":
+            db.q("UPDATE saved_filters SET name=?,expression=? WHERE id=?",
+                 (b.get("name","filter"),b.get("expression",""),rid))
+        elif method=="PUT":
+            db.q("UPDATE alert_rules SET name=?,metric=?,threshold=?,cooldown_min=?,active=? WHERE id=?",
+                 (b.get("name","rule"),b.get("metric","bytes"),int(b.get("threshold",0)),
+                  int(b.get("cooldown_min",15)),int(b.get("active",1)),rid))
+        if db.sqlite: db.conn.commit()
+        return self.send_json({"ok":True})
+
+    def crud_dashboards(self, method, path, u):
+        parts = path.split("/")
+        if method == "GET":
+            rows = db.all("SELECT * FROM dashboards WHERE user_id=? ORDER BY id", (u["id"],))
+            for r in rows: r["panels"] = json.loads(r["panels"] or "[]")
+            return self.send_json({"dashboards": rows})
+        b = self.body()
+        if method == "POST":
+            cur = db.q("INSERT INTO dashboards(user_id,name,panels,updated_at) VALUES (?,?,?,?)",
+                       (u["id"], b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now()))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"id": cur.lastrowid}, 201)
+        did = int(parts[3])
+        if method == "PUT":
+            db.q("UPDATE dashboards SET name=?,panels=?,updated_at=? WHERE id=? AND user_id=?",
+                 (b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now(), did, u["id"]))
+        elif method == "DELETE":
+            db.q("DELETE FROM dashboards WHERE id=? AND user_id=?", (did, u["id"]))
+        if db.sqlite: db.conn.commit()
+        return self.send_json({"ok": True})
+
+    def crud_users(self, method, path):
+        parts = path.split("/")
+        if method == "GET":
+            return self.send_json({"users": db.all(
+                "SELECT id,username,role,active,created_at FROM users ORDER BY id")})
+        b = self.body()
+        if method == "POST":
+            cur = db.q("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)",
+                       (b["username"], hash_password(b["password"]), b.get("role", "viewer"), now()))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"id": cur.lastrowid}, 201)
+        uid = int(parts[3])
+        if method == "PUT":
+            db.q("UPDATE users SET role=?,active=? WHERE id=?",
+                 (b.get("role", "viewer"), int(b.get("active", 1)), uid))
+            if b.get("password"):
+                db.q("UPDATE users SET password_hash=? WHERE id=?", (hash_password(b["password"]), uid))
+        elif method == "DELETE":
+            db.q("DELETE FROM users WHERE id=?", (uid,))
+        if db.sqlite: db.conn.commit()
+        return self.send_json({"ok": True})
+
+    def crud_keys(self, method, path):
+        parts = path.split("/")
+        if method == "GET":
+            return self.send_json({"keys": db.all(
+                "SELECT id,name,prefix,scopes,active,created_at,last_used_at FROM api_keys ORDER BY id")})
+        b = self.body()
+        if method == "POST":
+            key = "nf_" + secrets.token_urlsafe(32)
+            cur = db.q("""INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at)
+                          VALUES (?,?,?,?,?)""",
+                       (b.get("name", "key"), sha256(key), key[:10], b.get("scopes", "read"), now()))
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"id": cur.lastrowid, "key": key}, 201)  # shown once
+        kid = int(parts[3])
+        if method == "PUT":
+            db.q("UPDATE api_keys SET name=?,scopes=?,active=? WHERE id=?",
+                 (b.get("name", "key"), b.get("scopes", "read"), int(b.get("active", 1)), kid))
+        elif method == "DELETE":
+            db.q("DELETE FROM api_keys WHERE id=?", (kid,))
+        if db.sqlite: db.conn.commit()
+        return self.send_json({"ok": True})
+
+def main():
+    global db
+    db = DB(); db.init()
+    if not db.one("SELECT id FROM users LIMIT 1"):
+        pw = os.environ.get("NETFLOW_ADMIN_PASSWORD") or secrets.token_urlsafe(16)
+        db.q("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)",
+             (os.environ.get("NETFLOW_ADMIN_USER", "admin"), hash_password(pw), "admin", now()))
+        if db.sqlite: db.conn.commit()
+        if not os.environ.get("NETFLOW_ADMIN_PASSWORD"):
+            open("/etc/netflow-panel-admin.txt", "w").write(f"admin / {pw}\n")
+            os.chmod("/etc/netflow-panel-admin.txt", 0o600)
+    port = int(os.environ.get("NETFLOW_PORT", "8090"))
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+
+if __name__ == "__main__":
+    main()

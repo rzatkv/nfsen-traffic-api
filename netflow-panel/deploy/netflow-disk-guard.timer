@@ -1,0 +1,13 @@
+[Unit]
+Description=Run NetFlow Panel disk guard every 15 minutes
+Documentation=file:///opt/netflow-panel/README.md
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Persistent=true
+Unit=netflow-disk-guard.service
+
+[Install]
+WantedBy=timers.target

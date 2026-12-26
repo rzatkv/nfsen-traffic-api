@@ -1,0 +1,13 @@
+[Unit]
+Description=Run NetFlow Panel collector every 3 minutes
+Documentation=file:///opt/netflow-panel/README.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+AccuracySec=10s
+Persistent=true
+Unit=netflow-collector.service
+
+[Install]
+WantedBy=timers.target

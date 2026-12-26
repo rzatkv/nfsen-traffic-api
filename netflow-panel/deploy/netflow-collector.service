@@ -1,0 +1,22 @@
+[Unit]
+Description=NetFlow Panel collector (aggregate nfcapd files into MySQL)
+Documentation=file:///opt/netflow-panel/README.md
+After=network.target mysql.service mariadb.service
+Wants=network.target
+
+[Service]
+Type=oneshot
+User=netflow
+Group=netflow
+WorkingDirectory=/opt/netflow-panel
+EnvironmentFile=/etc/netflow-panel.env
+ExecStart=/usr/bin/python3 -m app.collector
+TimeoutStartSec=600
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/netflow-panel /var/log/netflow-panel
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=netflow-collector

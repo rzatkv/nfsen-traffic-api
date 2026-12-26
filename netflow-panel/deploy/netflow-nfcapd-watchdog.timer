@@ -1,0 +1,13 @@
+[Unit]
+Description=Run NetFlow Panel nfcapd watchdog every 5 minutes
+Documentation=file:///opt/netflow-panel/README.md
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=netflow-nfcapd-watchdog.service
+
+[Install]
+WantedBy=timers.target

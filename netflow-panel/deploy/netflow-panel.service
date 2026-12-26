@@ -1,0 +1,28 @@
+[Unit]
+Description=NetFlow Panel web service
+Documentation=file:///opt/netflow-panel/README.md
+After=network.target mysql.service mariadb.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=netflow
+Group=netflow
+WorkingDirectory=/opt/netflow-panel
+EnvironmentFile=/etc/netflow-panel.env
+ExecStart=/usr/bin/python3 -m app.server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=8192
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/netflow-panel /var/log/netflow-panel
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=netflow-panel
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=NetFlow Panel disk guard (panel-owned files only, never nfcapd data)
+Documentation=file:///opt/netflow-panel/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/netflow-panel/netflow-disk-guard.sh
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=netflow-disk-guard

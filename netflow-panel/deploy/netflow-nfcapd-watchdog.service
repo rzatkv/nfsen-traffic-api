@@ -1,0 +1,15 @@
+[Unit]
+Description=NetFlow Panel nfcapd watchdog (restart collection service if down)
+Documentation=file:///opt/netflow-panel/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/netflow-panel/netflow-nfcapd-watchdog.sh
+TimeoutStartSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=netflow-nfcapd-watchdog

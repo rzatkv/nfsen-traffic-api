@@ -1,0 +1,10 @@
+/var/log/netflow-panel/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
