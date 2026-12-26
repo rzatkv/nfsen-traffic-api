@@ -1274,7 +1274,10 @@ function normalizePanel(p, index) {
     id: String(p.id || uid('panel')),
     type: PANEL_TYPES.some((t) => t.value === p.type) ? p.type : 'timeseries',
     title: p.title || panelTypeLabel(p.type || 'timeseries'),
-    interface: p.interface || '',
+    // Default Traffic/Throughput/Utilisation panels are TOTAL DEVICE
+    // (all interfaces, in+out ~31 Gbps), never a single interface.
+    interface: (p.interface === '__device__' || (!p.scope && ['Traffic','Throughput','Utilisation'].includes(p.title))) ? '__device__' : (p.interface || ''),
+    scope: p.interface === '__device__' || (!p.scope && ['Traffic','Throughput','Utilisation'].includes(p.title)) ? 'device' : (p.scope || 'interface'),
     x: Math.max(0, Math.min(11, Math.round(num(p.x, 0)))),
     y: Math.max(0, Math.round(num(p.y, index || 0))),
     w: Math.max(2, Math.min(12, Math.round(num(p.w, 6)))),
@@ -1289,19 +1292,20 @@ async function renderPanelBody(panel, bodyEl) {
       await renderTopPanel(panel, bodyEl, colors);
       return;
     }
-    let iface = panel.interface || '';
-    if (!iface || /^if\d+$/.test(iface)) {
+    const isDevice = panel.interface === '__device__' || panel.scope === 'device';
+    let iface = isDevice ? '' : (panel.interface || '');
+    if (!isDevice && (!iface || /^if\d+$/.test(iface))) {
       const busiest = [...state.interfaces].sort((a,b)=>((b.in_bytes||0)+(b.out_bytes||0))-((a.in_bytes||0)+(a.out_bytes||0)))[0];
       iface = busiest ? ifaceName(busiest) : iface;
     }
-    if (!iface) {
+    if (!isDevice && !iface) {
       bodyEl.innerHTML = '<div class="panel-empty">No interface selected. Edit this panel to choose one.</div>';
       return;
     }
     const { points, step, from, to } = await fetchSeries(iface);
     if (!bodyEl.isConnected) return;
     if (!points.length) {
-      bodyEl.innerHTML = '<div class="panel-empty">No flow data for ' + esc(iface) + ' in this range.</div>';
+      bodyEl.innerHTML = '<div class="panel-empty">No flow data for ' + esc(isDevice ? 'the device (all interfaces)' : iface) + ' in this range.</div>';
       return;
     }
     const stepSec = pointStepSeconds(points, step);
@@ -1319,13 +1323,36 @@ async function renderPanelBody(panel, bodyEl) {
     }
 
     if (panel.type === 'timeseries') {
-      const series = [
+      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
+      const series = isDevice ? [
+        { label: 'Total device (in + out)', color: colors.down, data: totalRate, fill: true },
+        { label: 'Ingress (all interfaces)', color: colors.up, data: inRate, fill: false },
+        { label: 'Egress (all interfaces)', color: '#f59e0b', data: outRate, fill: false },
+      ] : [
         { label: 'Download', color: colors.down, data: outRate, fill: true },
         { label: 'Upload', color: colors.up, data: inRate, fill: true },
       ];
       bodyEl.innerHTML = '<canvas class="chart" aria-label="' + esc(panel.title) + ' chart"></canvas>' + legendHtml(series, fmtBps);
       const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to });
       wireLegend(bodyEl, inst);
+    } else if (panel.type === 'stat' && isDevice) {
+      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
+      const peakTotal = Math.max(...totalRate.map((d) => d.v));
+      const totalVol = points.reduce((s2, p) => s2 + p.in_bytes + p.out_bytes, 0);
+      bodyEl.innerHTML = '<div class="stat-split">' +
+        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.down) + '"></span>Total device (in + out)</div>' +
+        '<div class="stat-value">' + esc(fmtBps(liveIn + liveOut)) + '</div>' +
+        '<div class="stat-sub">Ingress ' + esc(fmtBps(liveIn)) + ' · Egress ' + esc(fmtBps(liveOut)) + ' · all interfaces</div>' +
+        '<canvas class="spark spark-down" aria-hidden="true"></canvas></div>' +
+        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.up) + '"></span>Peak total</div>' +
+        '<div class="stat-value">' + esc(fmtBps(peakTotal)) + '</div>' +
+        '<div class="stat-sub">Volume in range ' + esc(fmtBytes(totalVol)) + '</div>' +
+        '<canvas class="spark spark-up" aria-hidden="true"></canvas></div></div>';
+      requestAnimationFrame(() => {
+        const sd = $('canvas.spark-down', bodyEl), su = $('canvas.spark-up', bodyEl);
+        if (sd && sd.isConnected) drawSparkline(sd, totalRate, colors.down);
+        if (su && su.isConnected) drawSparkline(su, totalRate, colors.up);
+      });
     } else if (panel.type === 'stat') {
       const lastIn = liveIn;
       const lastOut = liveOut;
@@ -1346,6 +1373,16 @@ async function renderPanelBody(panel, bodyEl) {
         if (sd && sd.isConnected) drawSparkline(sd, outRate, colors.down);
         if (su && su.isConnected) drawSparkline(su, inRate, colors.up);
       });
+    } else if (panel.type === 'gauge' && isDevice) {
+      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
+      const peakTotal = Math.max(...totalRate.map((d) => d.v), 1);
+      const liveTotal = liveIn + liveOut;
+      bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Total device speed gauge"></canvas>' +
+        '<div class="gauge-value">' + esc(fmtBps(liveTotal)) + '</div>' +
+        '<div class="gauge-sub">Total device (in + out), all interfaces · Ingress ' + esc(fmtBps(liveIn)) +
+        ' · Egress ' + esc(fmtBps(liveOut)) + ' · peak in range ' + esc(fmtBps(peakTotal)) + '</div></div>';
+      const canvas = $('canvas', bodyEl);
+      requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, (liveTotal / peakTotal) * 100, true); });
     } else if (panel.type === 'gauge') {
       const speed = ifaceSpeedBps(findInterface(iface));
       const lastIn = liveIn;
@@ -1453,13 +1490,10 @@ async function loadDashboards() {
   return state.dashboards;
 }
 function defaultPanels() {
-  const busiest = [...state.interfaces].sort((a,b)=>((b.in_bytes||0)+(b.out_bytes||0))-((a.in_bytes||0)+(a.out_bytes||0)))[0];
-  const first = busiest ? ifaceName(busiest) : '';
-  const second = first;
   return [
-    { id: uid('panel'), type: 'timeseries', title: 'Traffic', interface: first, x: 0, y: 0, w: 8, h: 4 },
-    { id: uid('panel'), type: 'gauge', title: 'Utilisation', interface: first, x: 8, y: 0, w: 4, h: 4 },
-    { id: uid('panel'), type: 'stat', title: 'Throughput', interface: second, x: 0, y: 4, w: 4, h: 3 },
+    { id: uid('panel'), type: 'timeseries', title: 'Traffic', interface: '__device__', scope: 'device', x: 0, y: 0, w: 8, h: 4 },
+    { id: uid('panel'), type: 'gauge', title: 'Utilisation', interface: '__device__', scope: 'device', x: 8, y: 0, w: 4, h: 4 },
+    { id: uid('panel'), type: 'stat', title: 'Throughput', interface: '__device__', scope: 'device', x: 0, y: 4, w: 4, h: 3 },
     { id: uid('panel'), type: 'top', title: 'Top interfaces', interface: '', x: 4, y: 4, w: 8, h: 3 },
   ];
 }
@@ -1675,7 +1709,7 @@ function buildPanelEl(panel, grid) {
   el.innerHTML =
     '<header class="panel-header" title="Drag to move">' +
     '<h3 class="panel-title">' + esc(panel.title) +
-    (panel.interface ? '<small>' + esc(panel.interface) + '</small>' : '') + '</h3>' +
+    (panel.interface === '__device__' ? '<small>All interfaces · total (in + out)</small>' : panel.interface ? '<small>' + esc(panel.interface) + '</small>' : '') + '</h3>' +
     '<div class="panel-tools">' +
     '<button class="icon-btn" data-act="edit" type="button" title="Edit panel" aria-label="Edit panel">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
@@ -1797,7 +1831,7 @@ function attachResize(panel, el, grid) {
 }
 
 function panelFormFields(panel) {
-  const ifaceOptions = [{ value: '', label: panel.type === 'top' ? 'All interfaces' : 'First interface' }]
+  const ifaceOptions = [{ value: '__device__', label: 'All interfaces — total device (in + out)' }, { value: '', label: panel.type === 'top' ? 'All interfaces' : 'First interface' }]
     .concat(state.interfaces.map((i) => {
       const name = ifaceName(i);
       const desc = i.description ? ' — ' + i.description : '';
@@ -1819,6 +1853,7 @@ async function editPanel(panel) {
   panel.title = values.title;
   panel.type = values.type;
   panel.interface = values.interface;
+  panel.scope = values.interface === '__device__' ? 'device' : 'interface';
   panel.w = Math.max(2, Math.min(12 - panel.x, Math.round(num(values.w, panel.w))));
   panel.h = Math.max(2, Math.min(12, Math.round(num(values.h, panel.h))));
   saveDashboardDebounced();
@@ -1830,7 +1865,7 @@ async function addPanel() {
   const bottom = d.panels.reduce((max, p) => Math.max(max, p.y + p.h), 0);
   const draft = {
     id: uid('panel'), type: 'timeseries', title: 'Traffic',
-    interface: state.interfaces[0] ? ifaceName(state.interfaces[0]) : '',
+    interface: '__device__', scope: 'device',
     x: 0, y: bottom, w: 6, h: 4,
   };
   const values = await openModal({
@@ -1840,6 +1875,7 @@ async function addPanel() {
   draft.title = values.title;
   draft.type = values.type;
   draft.interface = values.interface;
+  draft.scope = values.interface === '__device__' ? 'device' : 'interface';
   draft.w = Math.max(2, Math.min(12, Math.round(num(values.w, 6))));
   draft.h = Math.max(2, Math.min(12, Math.round(num(values.h, 4))));
   d.panels.push(draft);
