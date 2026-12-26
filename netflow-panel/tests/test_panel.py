@@ -171,3 +171,28 @@ class T5(unittest.TestCase):
             httpd.shutdown(); c.NFLOW_DIR = old_dir
             if old_bin: os.environ["NFDUMP_BIN"]=old_bin
             else: os.environ.pop("NFDUMP_BIN",None)
+
+class T6(unittest.TestCase):
+    def test_mysql_literal_percent_escaped(self):
+        # Regression: PyMySQL %-formatting choked on DATE_FORMAT '%Y-%m-%d'
+        # (ValueError: unsupported format character 'Y'). DB.q must escape
+        # literal % to %% for MySQL, for every usage granularity format.
+        captured = {}
+        class FakeCur:
+            def execute(self, sql, args): captured["sql"], captured["args"] = sql, args
+            def fetchall(self): return []
+            def fetchone(self): return None
+        class FakeConn:
+            def ping(self, reconnect=False): pass
+            def cursor(self): return FakeCur()
+            def close(self): pass
+        db = DB.__new__(DB)
+        import threading as _t
+        db.sqlite = False; db.ph = "%s"; db._lock = _t.RLock(); db.conn = FakeConn()
+        for fmt in ("%Y-%m-%d %H:00", "%Y-%m-%d", "%Y-%m", "%Y"):
+            db.q(f"SELECT DATE_FORMAT(day,'{fmt}') period FROM daily WHERE day BETWEEN ? AND ?",
+                 ("2026-12-13", "2026-12-26"))
+            # Simulate PyMySQL client-side interpolation: must not raise,
+            # and the SQL sent to MySQL must contain the single-% format.
+            rendered = captured["sql"] % captured["args"]
+            self.assertIn(f"'{fmt}'", rendered)

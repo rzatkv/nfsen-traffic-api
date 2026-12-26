@@ -90,6 +90,10 @@ class DB:
         except Exception: pass
         self.conn = self._connect()
     def q(self, sql, args=()):
+        if not self.sqlite:
+            # PyMySQL treats % as a placeholder marker; escape literal
+            # percent signs (e.g. DATE_FORMAT '%Y-%m-%d') before adding %s.
+            sql = sql.replace("%", "%%")
         sql = sql.replace("?", self.ph)
         with self._lock:
             for attempt in (0, 1):
