@@ -876,26 +876,33 @@ function drawTimeChart(canvas, series, opts) {
     ctx.fillStyle = cssVar('--chart-label');
     ctx.fillText(label, Math.min(Math.max(x(ts), padL + 18), padL + plotW - 18), padT + plotH + 6);
   }
-  // series
+  // series — Grafana-style smooth area with vertical gradient
+  const smoothPath = (pts) => {
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+      ctx.bezierCurveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
+                        p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]);
+    }
+  };
   for (const s of series) {
     if (s.hidden || !s.data.length) continue;
+    const pts = s.data.map((d) => [x(d.ts), y(d.v)]);
     if (s.fill) {
-      ctx.beginPath();
-      s.data.forEach((d, i) => { const px = x(d.ts), py = y(Math.max(d.v, min)); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
-      ctx.lineTo(x(s.data[s.data.length - 1].ts), y(Math.max(0, min)));
-      ctx.lineTo(x(s.data[0].ts), y(Math.max(0, min)));
-      ctx.closePath();
-      ctx.globalAlpha = 0.13;
-      ctx.fillStyle = s.color;
-      ctx.fill();
-      ctx.globalAlpha = 1;
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, s.color + '59'); grad.addColorStop(0.55, s.color + '26'); grad.addColorStop(1, s.color + '03');
+      ctx.beginPath(); smoothPath(pts);
+      ctx.lineTo(pts[pts.length - 1][0], y(Math.max(0, min)));
+      ctx.lineTo(pts[0][0], y(Math.max(0, min)));
+      ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
     }
-    ctx.beginPath();
-    s.data.forEach((d, i) => { const px = x(d.ts), py = y(d.v); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
-    ctx.strokeStyle = s.color;
-    ctx.lineWidth = 1.8;
-    ctx.lineJoin = 'round';
-    ctx.stroke();
+    ctx.beginPath(); smoothPath(pts);
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2.2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.shadowColor = s.color; ctx.shadowBlur = 5; ctx.stroke(); ctx.shadowBlur = 0;
+    const last = pts[pts.length - 1];
+    ctx.beginPath(); ctx.arc(last[0], last[1], 3.4, 0, Math.PI * 2);
+    ctx.fillStyle = s.color; ctx.fill();
+    ctx.lineWidth = 1.6; ctx.strokeStyle = cssVar('--panel'); ctx.stroke();
   }
   return { x, y, from, to, padL, padR, padT, plotW, plotH };
 }
@@ -988,11 +995,16 @@ function hideChartTooltip() {
   const tip = $('#chart-tooltip');
   if (tip) tip.hidden = true;
 }
-function legendHtml(series) {
-  return '<div class="legend">' + series.map((s, i) =>
-    '<button type="button" data-legend="' + i + '" class="' + (s.hidden ? 'off' : '') + '" title="Toggle series">' +
-    '<span class="swatch" style="background:' + esc(s.color) + '"></span>' + esc(s.label) + '</button>'
-  ).join('') + '</div>';
+function legendHtml(series, format) {
+  const fmt = format || fmtBps;
+  return '<div class="legend">' + series.map((s, i) => {
+    const vals = s.data.map((d) => d.v);
+    const cur = vals.length ? vals[vals.length - 1] : 0;
+    const peak = vals.length ? Math.max(...vals) : 0;
+    return '<button type="button" data-legend="' + i + '" class="' + (s.hidden ? 'off' : '') + '" title="Toggle series">' +
+    '<span class="swatch" style="background:' + esc(s.color) + '"></span>' + esc(s.label) +
+    ' <strong>' + esc(fmt(cur)) + '</strong><span class="legend-peak">peak ' + esc(fmt(peak)) + '</span></button>';
+  }).join('') + '</div>';
 }
 function wireLegend(container, inst) {
   $$('[data-legend]', container).forEach((btn) => {
@@ -1017,7 +1029,7 @@ function drawSparkline(canvas, data, color) {
   ctx.lineTo(x(data.length - 1), h - 2);
   ctx.lineTo(x(0), h - 2);
   ctx.closePath();
-  ctx.globalAlpha = 0.16; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+  ctx.globalAlpha = 0.22; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
   ctx.beginPath();
   data.forEach((d, i) => { i ? ctx.lineTo(x(i), y(d.v)) : ctx.moveTo(x(i), y(d.v)); });
   ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.lineJoin = 'round'; ctx.stroke();
@@ -1304,10 +1316,10 @@ async function renderPanelBody(panel, bodyEl) {
 
     if (panel.type === 'timeseries') {
       const series = [
-        { label: 'In', color: colors.in, data: inRate, fill: true },
-        { label: 'Out', color: colors.out, data: outRate, fill: true },
+        { label: 'Download', color: colors.in, data: inRate, fill: true },
+        { label: 'Upload', color: colors.out, data: outRate, fill: true },
       ];
-      bodyEl.innerHTML = '<canvas class="chart" aria-label="' + esc(panel.title) + ' chart"></canvas>' + legendHtml(series);
+      bodyEl.innerHTML = '<canvas class="chart" aria-label="' + esc(panel.title) + ' chart"></canvas>' + legendHtml(series, fmtBps);
       const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to });
       wireLegend(bodyEl, inst);
     } else if (panel.type === 'stat') {
@@ -1315,17 +1327,21 @@ async function renderPanelBody(panel, bodyEl) {
       const lastOut = liveOut;
       const totalIn = points.reduce((s, p) => s + p.in_bytes, 0);
       const totalOut = points.reduce((s, p) => s + p.out_bytes, 0);
-      const peak = Math.max(...inRate.map((d) => d.v), ...outRate.map((d) => d.v));
-      bodyEl.innerHTML = '<div class="stat-panel">' +
-        '<div class="stat-value">' + esc(fmtBps(lastIn + lastOut)) + '</div>' +
-        '<div class="stat-sub">In ' + esc(fmtBps(lastIn)) + ' · Out ' + esc(fmtBps(lastOut)) +
-        ' · Peak ' + esc(fmtBps(peak)) + '</div>' +
-        '<div class="stat-sub">Total ' + esc(fmtBytes(totalIn + totalOut)) +
-        ' (' + esc(fmtBytes(totalIn)) + ' in / ' + esc(fmtBytes(totalOut)) + ' out)</div>' +
-        '<canvas class="spark" aria-hidden="true"></canvas></div>';
-      const spark = $('canvas.spark', bodyEl);
-      const combined = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
-      requestAnimationFrame(() => { if (spark.isConnected) drawSparkline(spark, combined, colors.in); });
+            const peakIn = Math.max(...inRate.map((d) => d.v)), peakOut = Math.max(...outRate.map((d) => d.v));
+      bodyEl.innerHTML = '<div class="stat-split">' +
+        '<div class="stat-dir stat-down"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.in) + '"></span>Download</div>' +
+        '<div class="stat-value">' + esc(fmtBps(lastIn)) + '</div>' +
+        '<div class="stat-sub">Peak ' + esc(fmtBps(peakIn)) + ' · Total ' + esc(fmtBytes(totalIn)) + '</div>' +
+        '<canvas class="spark spark-down" aria-hidden="true"></canvas></div>' +
+        '<div class="stat-dir stat-up"><div class="stat-dir-label"><span class="swatch" style="background:' + esc(colors.out) + '"></span>Upload</div>' +
+        '<div class="stat-value">' + esc(fmtBps(lastOut)) + '</div>' +
+        '<div class="stat-sub">Peak ' + esc(fmtBps(peakOut)) + ' · Total ' + esc(fmtBytes(totalOut)) + '</div>' +
+        '<canvas class="spark spark-up" aria-hidden="true"></canvas></div></div>';
+      requestAnimationFrame(() => {
+        const sd = $('canvas.spark-down', bodyEl), su = $('canvas.spark-up', bodyEl);
+        if (sd && sd.isConnected) drawSparkline(sd, inRate, colors.in);
+        if (su && su.isConnected) drawSparkline(su, outRate, colors.out);
+      });
     } else if (panel.type === 'gauge') {
       const speed = ifaceSpeedBps(findInterface(iface));
       const lastIn = liveIn;
@@ -1336,7 +1352,7 @@ async function renderPanelBody(panel, bodyEl) {
       bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Utilisation gauge"></canvas>' +
         '<div class="gauge-value">' + esc(pct.toFixed(1)) + '%</div>' +
         '<div class="gauge-sub">' + esc(fmtBps(peakDir)) + (speed ? ' of ' + esc(fmtBps(speed)) + ' link' : ' (peak in range)') +
-        ' · In ' + esc(fmtBps(lastIn)) + ' · Out ' + esc(fmtBps(lastOut)) + '</div></div>';
+        ' · Download ' + esc(fmtBps(lastIn)) + ' · Upload ' + esc(fmtBps(lastOut)) + '</div></div>';
       const canvas = $('canvas', bodyEl);
       requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, pct); });
     } else if (panel.type === 'table') {
@@ -1350,7 +1366,7 @@ async function renderPanelBody(panel, bodyEl) {
           '<td class="num">' + esc(fmtInt(p.flows)) + '</td></tr>';
       }).join('');
       bodyEl.innerHTML = '<div class="mini-table-wrap"><table class="mini"><thead><tr>' +
-        '<th>Time</th><th class="num">In</th><th class="num">Out</th><th class="num">Volume</th>' +
+        '<th>Time</th><th class="num">Download</th><th class="num">Upload</th><th class="num">Volume</th>' +
         '<th class="num">Packets</th><th class="num">Flows</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
     }
   } catch (err) {
@@ -1386,10 +1402,10 @@ async function renderTopPanel(panel, bodyEl, colors) {
     return '<div class="top-row"><span class="top-name" title="' + esc(r.name) + '">' + esc(r.name) + '</span>' +
       '<span class="top-bar"><span class="seg-in" style="width:' + inPct.toFixed(1) + '%"></span>' +
       '<span class="seg-out" style="width:' + outPct.toFixed(1) + '%"></span></span>' +
-      '<span class="top-val">' + esc(fmtBytes(total)) + '</span></div>';
+      '<span class="top-val">↓ ' + esc(fmtBytes(r.inB)) + ' · ↑ ' + esc(fmtBytes(r.outB)) + '</span></div>';
   }).join('') + '</div>' +
-  '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> In</span>' +
-  '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Out</span></div>';
+  '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> Download</span>' +
+  '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Upload</span></div>';
 }
 
 /* ============================== dashboards ============================== */
@@ -1824,8 +1840,8 @@ async function viewExplore(main, seq) {
     if (state.exploreMetric === 'packets') {
       format = (v) => fmtCount(v) + ' pps';
       series = [
-        { label: 'In packets', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.in_packets / stepSec })) },
-        { label: 'Out packets', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.out_packets / stepSec })) },
+        { label: 'Download packets', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.in_packets / stepSec })) },
+        { label: 'Upload packets', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: p.out_packets / stepSec })) },
       ];
     } else if (state.exploreMetric === 'flows') {
       format = (v) => fmtCount(v) + ' flows';
@@ -1833,8 +1849,8 @@ async function viewExplore(main, seq) {
     } else {
       format = fmtBps;
       series = [
-        { label: 'In', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.in_bytes * 8) / stepSec })) },
-        { label: 'Out', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.out_bytes * 8) / stepSec })) },
+        { label: 'Download', color: colors.in, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.in_bytes * 8) / stepSec })) },
+        { label: 'Upload', color: colors.out, fill: true, data: points.map((p) => ({ ts: p.ts, v: (p.out_bytes * 8) / stepSec })) },
       ];
     }
     const totalIn = points.reduce((s, p) => s + p.in_bytes, 0);
@@ -1848,19 +1864,19 @@ async function viewExplore(main, seq) {
 
     body.innerHTML =
       '<div class="stat-cards">' +
-      kpi('Total in', fmtBytes(totalIn), 'avg ' + fmtBps(avgIn)) +
-      kpi('Total out', fmtBytes(totalOut), 'avg ' + fmtBps(avgOut)) +
-      kpi('Peak in', fmtBps(peakIn), speed ? (peakIn / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
-      kpi('Peak out', fmtBps(peakOut), speed ? (peakOut / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
+      kpi('Download total', fmtBytes(totalIn), 'avg ' + fmtBps(avgIn)) +
+      kpi('Upload total', fmtBytes(totalOut), 'avg ' + fmtBps(avgOut)) +
+      kpi('Peak download', fmtBps(peakIn), speed ? (peakIn / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
+      kpi('Peak upload', fmtBps(peakOut), speed ? (peakOut / speed * 100).toFixed(1) + '% of ' + fmtBps(speed) + ' link' : 'highest interval') +
       kpi('Flows', fmtCount(totalFlows), points.length + ' intervals · step ' + stepSec + 's') +
       '</div>' +
       '<section class="card card-pad"><h3 style="margin-bottom:10px">' + esc(iface) + ' — ' +
       esc(state.exploreMetric === 'bytes' ? 'throughput' : state.exploreMetric) + '</h3>' +
       '<div style="height:340px"><canvas class="chart" id="explore-chart" style="width:100%;height:100%;display:block" aria-label="Explore chart"></canvas></div>' +
-      legendHtml(series) + '</section>' +
+      legendHtml(series, format) + '</section>' +
       '<h3 style="margin:20px 0 10px">Intervals</h3>' +
       '<div class="table-wrap"><table class="data"><thead><tr><th>Time</th>' +
-      '<th class="num">In</th><th class="num">Out</th><th class="num">In volume</th><th class="num">Out volume</th>' +
+      '<th class="num">Download</th><th class="num">Upload</th><th class="num">Download volume</th><th class="num">Upload volume</th>' +
       '<th class="num">Packets</th><th class="num">Flows</th></tr></thead><tbody>' +
       points.slice(-50).reverse().map((p) =>
         '<tr><td>' + esc(fmtDateTime(p.ts)) + '</td>' +
@@ -1995,8 +2011,8 @@ async function viewDaily(main, seq) {
       '</div>' +
       '<section class="card card-pad"><h3 style="margin-bottom:10px">Daily volume (all interfaces)</h3>' +
       '<div style="height:280px"><canvas id="daily-chart" style="width:100%;height:100%;display:block" aria-label="Daily volume chart"></canvas></div>' +
-      '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> In</span>' +
-      '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Out</span></div></section>' +
+      '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.in) + '"></span> Download</span>' +
+      '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.out) + '"></span> Upload</span></div></section>' +
       '<h3 style="margin:20px 0 10px">Breakdown</h3>' +
       '<div class="table-wrap"><table class="data"><thead><tr><th>Date</th><th>Interface</th>' +
       '<th class="num">In</th><th class="num">Out</th><th class="num">Total</th><th class="num">Share</th></tr></thead><tbody>' +
