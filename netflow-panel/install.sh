@@ -365,25 +365,62 @@ else
     warn "No mysql/mariadb systemd unit found - checking if MySQL answers anyway"
 fi
 
-MYSQL_READY=0
-for _ in $(seq 1 30); do
-    if mysql -u root -e 'SELECT 1' >/dev/null 2>&1; then MYSQL_READY=1; break; fi
-    sleep 2
-done
-[ "$MYSQL_READY" -eq 1 ] || die "MySQL is not reachable as root via the local socket. Check: systemctl status ${MYSQL_UNIT:-mysql}"
+# Database password resolution: MYSQL_PASSWORD / NETFLOW_DB_PASSWORD
+# environment (operator-created db/user) > existing env file > generated.
+DB_PASSWORD="${MYSQL_PASSWORD:-${NETFLOW_DB_PASSWORD:-${EXISTING[MYSQL_PASSWORD]:-}}}"
+DB_PASSWORD_FROM_ENV=0
+[ -n "${MYSQL_PASSWORD:-${NETFLOW_DB_PASSWORD:-}}" ] && DB_PASSWORD_FROM_ENV=1
 
-DB_PASSWORD="${EXISTING[MYSQL_PASSWORD]:-}"
-if [ -z "$DB_PASSWORD" ]; then
-    DB_PASSWORD="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 48)"
-    [ "${#DB_PASSWORD}" -eq 48 ] || die "Failed to generate database password."
-    info "Generated a new database password (stored only in ${ENV_FILE})"
+# 1) If the app database/user already work (operator created them),
+#    root is not needed at all - skip it.
+app_db_works() {
+    [ -n "$DB_PASSWORD" ] || return 1
+    MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" \
+        -e "USE \`${DB_NAME}\`; SELECT 1" >/dev/null 2>&1 || \
+    MYSQL_PWD="$DB_PASSWORD" mysql -u "$DB_USER" \
+        -e "USE \`${DB_NAME}\`; SELECT 1" >/dev/null 2>&1
+}
+
+if app_db_works; then
+    ok "Existing database '${DB_NAME}' and user '${DB_USER}' verified - MySQL root not needed"
 else
-    info "Reusing existing database password from ${ENV_FILE}"
-fi
-
-# DB_PASSWORD is hex-only by construction (generated) or operator-kept;
-# it is passed via stdin SQL and never logged or printed.
-if ! mysql -u root >>"$INSTALL_LOG" 2>&1 <<SQL
+    # 2) Root via local socket (auth_socket), else prompt / env password.
+    MYSQL_READY=0
+    MYSQL_ROOT_PWD="${MYSQL_ROOT_PASSWORD:-}"
+    for _ in $(seq 1 15); do
+        if mysql -u root -e 'SELECT 1' >/dev/null 2>&1; then MYSQL_READY=1; break; fi
+        if [ -n "$MYSQL_ROOT_PWD" ] && MYSQL_PWD="$MYSQL_ROOT_PWD" mysql -u root -e 'SELECT 1' >/dev/null 2>&1; then
+            MYSQL_READY=1; break
+        fi
+        sleep 2
+    done
+    if [ "$MYSQL_READY" -ne 1 ] && [ -t 0 ]; then
+        printf 'MySQL root password (needed once to create database/user): '
+        read -rs MYSQL_ROOT_PWD || MYSQL_ROOT_PWD=""
+        printf '\n'
+        if [ -n "$MYSQL_ROOT_PWD" ] && MYSQL_PWD="$MYSQL_ROOT_PWD" mysql -u root -e 'SELECT 1' >/dev/null 2>&1; then
+            MYSQL_READY=1
+        fi
+    fi
+    [ "$MYSQL_READY" -eq 1 ] || die "MySQL root login failed (socket and password). Create the database/user manually, then re-run with: MYSQL_PASSWORD='<db password>' sudo -E bash install.sh"
+    mysql_root() {
+        if [ -n "${MYSQL_ROOT_PWD:-}" ]; then
+            MYSQL_PWD="$MYSQL_ROOT_PWD" mysql -u root "$@"
+        else
+            mysql -u root "$@"
+        fi
+    }
+    if [ -z "$DB_PASSWORD" ]; then
+        DB_PASSWORD="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 48)"
+        [ "${#DB_PASSWORD}" -eq 48 ] || die "Failed to generate database password."
+        info "Generated a new database password (stored only in ${ENV_FILE})"
+    elif [ "$DB_PASSWORD_FROM_ENV" -eq 1 ]; then
+        info "Using database password from environment (stored only in ${ENV_FILE})"
+    else
+        info "Reusing existing database password from ${ENV_FILE}"
+    fi
+    # DB_PASSWORD passed via stdin SQL, never logged or printed.
+    if ! mysql_root >>"$INSTALL_LOG" 2>&1 <<SQL
 CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS '${DB_USER}'@'127.0.0.1' IDENTIFIED BY '${DB_PASSWORD}';
 CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASSWORD}';
@@ -394,9 +431,10 @@ GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_USER}'@'localhost';
 FLUSH PRIVILEGES;
 SQL
 then
-    die "Failed to create database/user in MySQL."
+        die "Failed to create database/user in MySQL."
+    fi
+    ok "MySQL database and user ready (password stored only in ${ENV_FILE}, mode 600)"
 fi
-ok "MySQL database and user ready (password stored only in ${ENV_FILE}, mode 600)"
 
 # ------------------------------------------------------------------ env file
 step "Writing ${ENV_FILE} (mode 600)"
@@ -447,11 +485,10 @@ ok "${ENV_FILE} written (root:root, mode 600, secrets never printed)"
 
 # ------------------------------------------- schema init + admin upsert
 # Uses the app's own schema (app.db) so installer and app never drift.
-# Runs only when the admin password is explicit or newly generated;
-# a plain --repair/--update never resets an existing admin password.
-if [ "$ADMIN_PASSWORD_SOURCE" != "preserved" ]; then
-    step "Initialising database schema and admin account '${ADMIN_USER}'"
-    if ! python3 - >>"$INSTALL_LOG" 2>&1 <<'PYEOF'
+# Schema init always runs (idempotent); admin upsert only when the
+# password is explicit/generated, so --repair never resets it.
+step "Initialising database schema and admin account '${ADMIN_USER}'"
+if ! NETFLOW_UPSERT_ADMIN="$([ "$ADMIN_PASSWORD_SOURCE" != preserved ] && echo 1 || echo 0)" python3 - >>"$INSTALL_LOG" 2>&1 <<'PYEOF'
 import os, sys
 # Load the env file written by the installer (no secrets in argv/log).
 for line in open("/etc/netflow-panel.env"):
@@ -465,7 +502,8 @@ sys.path.insert(0, "/opt/netflow-panel")
 from app.db import DB, hash_password, now
 db = DB()
 db.init()
-db.q(
+if os.environ.get("NETFLOW_UPSERT_ADMIN") == "1":
+  db.q(
     "INSERT INTO users(username,password_hash,role,active,created_at) "
     "VALUES (?,?,?,1,?) "
     "ON DUPLICATE KEY UPDATE password_hash=VALUES(password_hash), "
@@ -475,13 +513,10 @@ db.q(
 )
 print("schema initialised, admin account upserted")
 PYEOF
-    then
-        die "Database schema/admin initialisation failed."
-    fi
-    ok "Schema ready, admin '${ADMIN_USER}' can log in"
-else
-    info "Existing admin password preserved (use --admin-password to reset it)"
+then
+    die "Database schema/admin initialisation failed."
 fi
+ok "Schema ready, admin '${ADMIN_USER}' can log in"
 
 if [ "$ADMIN_PASSWORD_SOURCE" = "generated" ]; then
     ( umask 077
