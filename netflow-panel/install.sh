@@ -435,6 +435,15 @@ then
     fi
     ok "MySQL database and user ready (password stored only in ${ENV_FILE}, mode 600)"
 fi
+# Interface names live in netflow_meta.interfaces (nfsen-traffic-api):
+# grant read-only access when that database exists; never fatal.
+if [ "${MYSQL_READY:-0}" -eq 1 ] && command -v mysql >/dev/null 2>&1; then
+    mysql_root >>"$INSTALL_LOG" 2>&1 <<SQL || warn "netflow_meta read grant skipped (interface names will fall back to ifindex)"
+GRANT SELECT ON netflow_meta.interfaces TO '${DB_USER}'@'127.0.0.1';
+GRANT SELECT ON netflow_meta.interfaces TO '${DB_USER}'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+fi
 
 # ------------------------------------------------------------------ env file
 step "Writing ${ENV_FILE} (mode 600)"

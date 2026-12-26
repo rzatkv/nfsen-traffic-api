@@ -24,8 +24,8 @@ def parse_nfdump_csv(text):
         for n in names:
             if n in header: return header.index(n)
         return -1
-    i_in, i_out = idx("inif", "input"), idx("outif", "output")
-    i_bytes, i_pkts, i_flows = idx("bytes", "ibyt"), idx("packets", "ipkt"), idx("flows")
+    i_in, i_out = idx("in", "inif", "input"), idx("out", "outif", "output")
+    i_bytes, i_pkts, i_flows = idx("ibyt", "bytes", "octets"), idx("ipkt", "packets"), idx("fl", "flows")
     out = {}
     for line in lines[1:]:
         p = line.split(",")
@@ -66,7 +66,7 @@ def collect_file(db, path, runner=None):
         return "skip"
     ts = file_bucket_ts(name)
     if runner is None:
-        r = subprocess.run([NFDUMP, "-r", path, "-A", "inif,outif", "-o", "csv", "-q"],
+        r = subprocess.run([NFDUMP, "-r", path, "-A", "in,out", "-o", "csv", "-q"],
                            capture_output=True, text=True, timeout=600)
         if r.returncode != 0:
             raise RuntimeError(f"nfdump failed for {name}: {r.stderr[:300]}")
@@ -116,16 +116,161 @@ def health(db=None):
             "newest_file_age_seconds": age, "disk_percent": disk_pct,
             "disk_warning": (disk_pct or 0) >= 80, "files": len(files)}
 
-def prune(db):
-    # 3-min buckets 14 days, daily forever -> DB stays tiny
-    db.q("DELETE FROM buckets WHERE bucket_ts < ?", (now() - 14 * 86400,))
+RAW_RETENTION_DAYS = 14      # 3-minute buckets
+HOURLY_RETENTION_DAYS = 400  # hourly aggregates (~13 months)
+# daily: forever. Monthly/yearly derived from daily.
+# Consumption totals are NEVER deleted; only granularity compacts,
+# and only after the coarser total is verified byte-exact.
+
+def rollup(db):
+    """Recompute hourly from buckets (idempotent replace per hour) and
+    verify each complete day: daily total must equal bucket sum exactly.
+    A mismatched daily row is repaired FROM the buckets (source of
+    truth) only while that day's buckets are still fully present."""
+    cutoff_hour = (now() // 3600) * 3600  # current hour still collecting
+    rows = db.all("""SELECT (bucket_ts/3600)*3600 hour_ts, ifindex,
+        SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
+        SUM(in_packets) in_packets, SUM(out_packets) out_packets,
+        SUM(flows) flows FROM buckets WHERE bucket_ts < ?
+        GROUP BY hour_ts, ifindex""" if db.sqlite else
+        """SELECT FLOOR(bucket_ts/3600)*3600 hour_ts, ifindex,
+        SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
+        SUM(in_packets) in_packets, SUM(out_packets) out_packets,
+        SUM(flows) flows FROM buckets WHERE bucket_ts < ?
+        GROUP BY hour_ts, ifindex""", (cutoff_hour,))
+    for r in rows:
+        db.q("REPLACE INTO hourly VALUES (?,?,?,?,?,?,?)",
+             (int(r["hour_ts"]), r["ifindex"], r["in_bytes"], r["out_bytes"],
+              r["in_packets"], r["out_packets"], r["flows"]))
+    today = datetime.fromtimestamp(now(), timezone.utc).strftime("%Y-%m-%d")
+    day_rows = db.all("""SELECT date(bucket_ts,'unixepoch') day, ifindex,
+        SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes FROM buckets
+        GROUP BY day, ifindex""" if db.sqlite else
+        """SELECT DATE(FROM_UNIXTIME(bucket_ts)) day, ifindex,
+        SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes FROM buckets
+        GROUP BY day, ifindex""")
+    verified = 0
+    for r in day_rows:
+        day = str(r["day"])
+        if day >= today:
+            continue  # incomplete day
+        daily = db.one("SELECT in_bytes,out_bytes FROM daily WHERE day=? AND ifindex=?",
+                       (day, r["ifindex"]))
+        if daily is None or (daily["in_bytes"], daily["out_bytes"]) != (r["in_bytes"], r["out_bytes"]):
+            # Repair from buckets; never shrink a verified total.
+            prev = db.one("SELECT in_bytes,out_bytes FROM rollup_verified WHERE day=? AND ifindex=?",
+                          (day, r["ifindex"]))
+            if prev and (prev["in_bytes"] + prev["out_bytes"]) > (r["in_bytes"] + r["out_bytes"]):
+                continue  # buckets partially pruned; verified total wins
+            db.q("REPLACE INTO daily VALUES (?,?,?,?,?,?,?)",
+                 (day, r["ifindex"], r["in_bytes"], r["out_bytes"], 0, 0, 0)) \
+                if daily is None else None
+            if daily is not None:
+                db.q("UPDATE daily SET in_bytes=?,out_bytes=? WHERE day=? AND ifindex=?",
+                     (r["in_bytes"], r["out_bytes"], day, r["ifindex"]))
+        db.q("REPLACE INTO rollup_verified VALUES (?,?,?,?,?)",
+             (day, r["ifindex"], r["in_bytes"], r["out_bytes"], now()))
+        verified += 1
     if db.sqlite: db.conn.commit()
+    return {"hourly_rows": len(rows), "verified_days": verified}
+
+def prune(db):
+    """Prune only verified data: buckets >14d whose day is verified in
+    daily; hourly >400d whose day is verified. Daily never pruned."""
+    rollup(db)
+    cutoff = now() - RAW_RETENTION_DAYS * 86400
+    verified_days = {str(r["day"]) for r in db.all(
+        "SELECT DISTINCT day FROM rollup_verified")}
+    pruned = 0
+    old = db.all("SELECT DISTINCT bucket_ts FROM buckets WHERE bucket_ts < ?",
+                 (cutoff,))
+    for r in old:
+        day = datetime.fromtimestamp(r["bucket_ts"], timezone.utc).strftime("%Y-%m-%d")
+        if day in verified_days:
+            cur = db.q("DELETE FROM buckets WHERE bucket_ts=?", (r["bucket_ts"],))
+            pruned += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    hourly_cutoff = now() - HOURLY_RETENTION_DAYS * 86400
+    old_h = db.all("SELECT DISTINCT hour_ts FROM hourly WHERE hour_ts < ?",
+                   (hourly_cutoff,))
+    for r in old_h:
+        day = datetime.fromtimestamp(r["hour_ts"], timezone.utc).strftime("%Y-%m-%d")
+        if day in verified_days:
+            db.q("DELETE FROM hourly WHERE hour_ts=?", (r["hour_ts"],))
+    # collected_files: raw nfcapd files are disk-guarded away after ~3d,
+    # so markers older than 30d can never be re-collected.
+    db.q("DELETE FROM collected_files WHERE collected_at < ?",
+         (now() - 30 * 86400,))
+    if db.sqlite: db.conn.commit()
+    return {"buckets_pruned": pruned}
+
+def db_size_report(db):
+    tables = {}
+    total = 0
+    for name in ("buckets", "hourly", "daily", "collected_files",
+                 "rollup_verified"):
+        rows = db.one(f"SELECT COUNT(*) c FROM {name}")["c"]
+        size = 0
+        if not db.sqlite:
+            r = db.one("""SELECT data_length+index_length s
+                FROM information_schema.tables
+                WHERE table_schema=DATABASE() AND table_name=?""", (name,))
+            size = int(r["s"] or 0) if r else 0
+        tables[name] = {"rows": rows, "bytes": size}
+        total += size
+    oldest = db.one("SELECT MIN(day) d FROM daily")
+    return {"retention": {"raw_bucket_days": RAW_RETENTION_DAYS,
+                          "hourly_days": HOURLY_RETENTION_DAYS,
+                          "daily": "forever"},
+            "tables": tables, "traffic_tables_bytes": total,
+            "oldest_daily": str(oldest["d"]) if oldest and oldest["d"] else None,
+            "verified_days": db.one(
+                "SELECT COUNT(*) c FROM rollup_verified")["c"]}
+
+
+RECOLLECT_BEFORE = 1798282800  # 2026-12-26 fix: files marked collected with empty agg
+
+def sync_interfaces(db):
+    n = 0
+    try:
+        import pymysql
+        c = pymysql.connect(host=os.environ.get("META_MYSQL_HOST", os.environ.get("MYSQL_HOST", "127.0.0.1")),
+            user=os.environ.get("META_MYSQL_USER", os.environ.get("MYSQL_USER", "netflow_panel")),
+            password=os.environ.get("META_MYSQL_PASSWORD", os.environ.get("MYSQL_PASSWORD", "")),
+            database="netflow_meta", cursorclass=pymysql.cursors.DictCursor, connect_timeout=5)
+        with c.cursor() as cur:
+            cur.execute("SELECT router_name,ifindex,ifname,description FROM interfaces")
+            rows = cur.fetchall()
+        c.close()
+        for r in rows:
+            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE router_name=VALUES(router_name),
+                    interface_name=VALUES(interface_name),description=VALUES(description),
+                    updated_at=VALUES(updated_at)""" if not db.sqlite else
+                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                    ON CONFLICT(ifindex) DO UPDATE SET router_name=excluded.router_name,
+                    interface_name=excluded.interface_name,description=excluded.description,
+                    updated_at=excluded.updated_at""",
+                 (int(r["ifindex"]), r["router_name"] or "Cisco7606", r["ifname"],
+                  r["description"] or "", now()))
+            n += 1
+    except Exception:
+        pass
+    for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
+        db.q("INSERT IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)" if not db.sqlite else
+             "INSERT OR IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)",
+             (int(r["ifindex"]), "Cisco7606", f"if{r['ifindex']}", "", now()))
+    if db.sqlite: db.conn.commit()
+    return n
 
 def main():
     db = DB(); db.init()
+    db.q("""DELETE FROM collected_files WHERE collected_at < ?
+            AND bucket_ts NOT IN (SELECT DISTINCT bucket_ts FROM buckets)""",
+         (RECOLLECT_BEFORE,))
     done = 0
     for f in find_files():
         if collect_file(db, f) == "done": done += 1
+    sync_interfaces(db)
     prune(db)
     h = health(db)
     if h["gap"]:

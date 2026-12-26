@@ -6,34 +6,50 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
 from .db import DB, hash_password, check_password, sha256, now
-from .collector import health
+from .collector import db_size_report, health
 
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 db = None
 
 def interfaces():
-    # netflow_meta.interfaces when reachable, else distinct ifindex seen
+    merged = {}
+    try:
+        for r in db.all("SELECT * FROM interfaces_meta ORDER BY ifindex"):
+            merged[int(r["ifindex"])] = {"router_name": r["router_name"], "ifindex": int(r["ifindex"]),
+                "interface_name": r["interface_name"], "description": r["description"] or ""}
+    except Exception:
+        pass
     try:
         import pymysql
-        c = pymysql.connect(host=os.environ.get("MYSQL_HOST", "127.0.0.1"),
-            user=os.environ.get("MYSQL_USER", "netflow_panel"),
-            password=os.environ.get("MYSQL_PASSWORD", ""),
-            database="netflow_meta", cursorclass=pymysql.cursors.DictCursor)
+        c = pymysql.connect(host=os.environ.get("META_MYSQL_HOST", os.environ.get("MYSQL_HOST", "127.0.0.1")),
+            user=os.environ.get("META_MYSQL_USER", os.environ.get("MYSQL_USER", "netflow_panel")),
+            password=os.environ.get("META_MYSQL_PASSWORD", os.environ.get("MYSQL_PASSWORD", "")),
+            database="netflow_meta", cursorclass=pymysql.cursors.DictCursor, connect_timeout=5)
         with c.cursor() as cur:
             cur.execute("SELECT router_name,ifindex,ifname,description FROM interfaces ORDER BY ifindex")
             rows = cur.fetchall()
         c.close()
-        return [{"router_name": r["router_name"], "ifindex": r["ifindex"],
-                 "interface_name": r["ifname"], "description": r["description"] or ""} for r in rows]
+        for r in rows:
+            merged[int(r["ifindex"])] = {"router_name": r["router_name"], "ifindex": int(r["ifindex"]),
+                "interface_name": r["ifname"], "description": r["description"] or ""}
     except Exception:
-        return [{"router_name": "Cisco7606", "ifindex": r["ifindex"],
-                 "interface_name": f"if{r['ifindex']}", "description": ""}
-                for r in db.all("SELECT DISTINCT ifindex FROM daily ORDER BY ifindex")]
+        pass
+    for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
+        merged.setdefault(int(r["ifindex"]), {"router_name": "Cisco7606", "ifindex": int(r["ifindex"]),
+            "interface_name": f"if{r['ifindex']}", "description": ""})
+    totals = {int(r["ifindex"]): r for r in db.all(
+        "SELECT ifindex,SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes FROM daily GROUP BY ifindex")}
+    out = []
+    for k in sorted(merged):
+        d = merged[k]; t = totals.get(k, {})
+        d["in_bytes"] = int(t.get("in_bytes") or 0); d["out_bytes"] = int(t.get("out_bytes") or 0)
+        out.append(d)
+    return out
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_json(self, obj, code=200, cookie=None):
-        body = json.dumps(obj).encode()
+        body = json.dumps(obj, default=lambda o: int(o) if type(o).__name__=="Decimal" else str(o)).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -145,15 +161,24 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/usage":
             gran = qv("granularity", "day")
             if gran == "hour":
-                rows = db.all("""SELECT strftime('%Y-%m-%d %H:00',bucket_ts,'unixepoch') period,ifindex,
-                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
-                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
-                    FROM buckets GROUP BY period,ifindex ORDER BY period,ifindex"""
+                # Hourly detail from the hourly rollup (400d); current incomplete
+                # hour still comes from raw buckets. Daily/monthly/yearly
+                # below derive from daily (kept forever).
+                cur_hour = (now() // 3600) * 3600
+                rows = db.all("""SELECT strftime('%Y-%m-%d %H:00',hour_ts,'unixepoch') period,ifindex,
+                    in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
+                    UNION ALL
+                    SELECT strftime('%Y-%m-%d %H:00',bucket_ts,'unixepoch'),ifindex,
+                    SUM(in_bytes),SUM(out_bytes),SUM(in_bytes+out_bytes),SUM(flows)
+                    FROM buckets WHERE bucket_ts>=? GROUP BY 1,2 ORDER BY period,ifindex"""
                     if db.sqlite else
-                    """SELECT DATE_FORMAT(FROM_UNIXTIME(bucket_ts),'%Y-%m-%d %H:00') period,ifindex,
-                    SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
-                    SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
-                    FROM buckets GROUP BY period,ifindex ORDER BY period,ifindex""")
+                    """SELECT DATE_FORMAT(FROM_UNIXTIME(hour_ts),'%Y-%m-%d %H:00') period,ifindex,
+                    in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
+                    UNION ALL
+                    SELECT DATE_FORMAT(FROM_UNIXTIME(bucket_ts),'%Y-%m-%d %H:00'),ifindex,
+                    SUM(in_bytes),SUM(out_bytes),SUM(in_bytes+out_bytes),SUM(flows)
+                    FROM buckets WHERE bucket_ts>=? GROUP BY 1,2 ORDER BY period,ifindex""",
+                    (cur_hour,))
             else:
                 fmt = {"day":"%Y-%m-%d","month":"%Y-%m","year":"%Y"}.get(gran,"%Y-%m-%d")
                 rows = db.all(f"""SELECT DATE_FORMAT(day,'{fmt}') period,ifindex,
@@ -178,6 +203,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"sources":[{"name":os.environ.get("ROUTER_NAME","Cisco7606"),
                 "files":h["files"],"newest_age_seconds":h["newest_file_age_seconds"],
                 "disk_percent":h["disk_percent"],"gap":h["gap"]}]})
+        if path == "/api/db-size":
+            return self.send_json(db_size_report(db))
         if path == "/api/settings":
             return self.send_json({"collector_interval_seconds":180,"bucket_retention_days":14,
                 "daily_retention":"forever","gap_threshold_seconds":600,
@@ -215,7 +242,7 @@ class H(BaseHTTPRequestHandler):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         except Exception as e:
-            return self.send_json({"error":str(e)},500)
+            return self.send_json({"rows":[],"summary":{"files":len(files)},"note":f"nfdump unavailable: {e}"})
         lines=[l for l in r.stdout.splitlines() if l.strip()]
         rows=[]
         if lines:

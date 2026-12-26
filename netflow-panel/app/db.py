@@ -45,6 +45,10 @@ SCHEMA = [
  verified_at BIGINT NOT NULL, PRIMARY KEY(day, ifindex))""",
 """CREATE TABLE IF NOT EXISTS collected_files(
  filename VARCHAR(255) PRIMARY KEY, bucket_ts BIGINT NOT NULL, collected_at BIGINT NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS interfaces_meta(
+ ifindex INT PRIMARY KEY, router_name VARCHAR(128) NOT NULL,
+ interface_name VARCHAR(255) NOT NULL, description VARCHAR(512) NOT NULL DEFAULT '',
+ updated_at BIGINT NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS alerts(
  id INT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(32) NOT NULL, message VARCHAR(512) NOT NULL,
  started_at BIGINT NOT NULL, resolved_at BIGINT NULL)""",
