@@ -192,21 +192,40 @@ class H(BaseHTTPRequestHandler):
             st,body=nfsen_api(sub+qs)
             return self.send_json(body if isinstance(body,dict) else {"data":body},
                                   st if st else 502)
+        if path == "/api/live":
+            h=health(db); last=db.one("SELECT MAX(bucket_ts) m,COUNT(*) c FROM buckets")
+            tot=db.one("SELECT SUM(in_bytes) i,SUM(out_bytes) o FROM daily")
+            return self.send_json({"server_time":now(),"health":h,
+              "last_bucket_ts":last["m"] if last else None,
+              "buckets":last["c"] if last else 0,
+              "interfaces":len(interfaces()),
+              "total_in_bytes":int((tot or {}).get("i") or 0),
+              "total_out_bytes":int((tot or {}).get("o") or 0)})
         if path == "/api/interfaces": return self.send_json({"interfaces": interfaces()})
         if path == "/api/alerts":
             return self.send_json({"alerts": db.all(
                 "SELECT * FROM alerts ORDER BY started_at DESC LIMIT 50")})
         if path == "/api/series":
-            frm, to = int(qv("from", now() - 86400)), int(qv("to", now()))
-            step = max(180, int(qv("step", 180)))
+            def _ts(v, dflt):
+                try: return int(float(v))
+                except Exception:
+                    try:
+                        from datetime import datetime
+                        return int(datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+                    except Exception: return dflt
+            frm, to = _ts(qv("from"), now() - 86400), _ts(qv("to"), now())
+            step = max(180, int(float(qv("step", 180))))
             ifx = qv("interface")
+            if ifx and not str(ifx).isdigit():
+                m = {i["interface_name"]: i["ifindex"] for i in interfaces()}
+                ifx = str(m.get(ifx, ""))
             sql = """SELECT (bucket_ts/?)*? ts, SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
                      SUM(in_packets) in_packets, SUM(out_packets) out_packets, SUM(flows) flows
                      FROM buckets WHERE bucket_ts BETWEEN ? AND ?"""
             args = [step, step, frm, to]
             if ifx: sql += " AND ifindex=?"; args.append(int(ifx))
             sql += " GROUP BY ts ORDER BY ts"
-            return self.send_json({"points": db.all(sql, args)})
+            pts=db.all(sql,args); last=db.one("SELECT MAX(bucket_ts) m FROM buckets"); return self.send_json({"points":pts,"server_time":now(),"last_bucket_ts":last["m"] if last else None})
         if path == "/api/daily":
             rows = db.all("""SELECT day date,ifindex,in_bytes,out_bytes,
                              in_bytes+out_bytes total_bytes,flows FROM daily
@@ -288,10 +307,10 @@ class H(BaseHTTPRequestHandler):
         agg = {"srcip":"srcip","dstip":"dstip","srcport":"srcport","dstport":"dstport",
                "proto":"proto","srcas":"srcas","dstas":"dstas"}.get(stat,"srcip")
         if path == "/api/conversations": agg = "srcip,dstip"
-        cmd = ["nfdump","-R",files[0]+":"+files[-1],"-A",agg,"-o","csv","-q","-n",str(limit)]
+        cmd = ["nfdump","-R",files[0]+":"+files[-1],"-A",agg,"-o","csv","-n",str(limit)]
         filt = qv("filter","")
         if path == "/api/flows":
-            cmd = ["nfdump","-R",files[0]+":"+files[-1],"-o","csv","-q","-n",str(limit)]
+            cmd = ["nfdump","-R",files[0]+":"+files[-1],"-o","csv","-n",str(limit)]
             if filt:
                 if not re.fullmatch(r"[A-Za-z0-9 ._:/()<>!=+-]+", filt):
                     return self.send_json({"error":"invalid filter"},400)

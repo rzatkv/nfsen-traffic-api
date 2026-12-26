@@ -27,3 +27,28 @@ class T(unittest.TestCase):
         import app.collector as c; c.NFLOW_DIR = "/nonexistent"
         self.assertTrue(health()["gap"])
 if __name__ == "__main__": unittest.main()
+
+REAL_CSV = """ts,te,td,sa,da,sp,dp,pr,flg,fwd,stos,ipkt,ibyt,opkt,obyt,in,out,srcas,dstas
+2026-12-26 12:00:00.000,2026-12-26 12:03:00.000,180.000,10.0.0.1,10.0.0.2,1234,80,6,0,0,0,10,1000,0,0,58,84,0,0
+Summary: total flows: 1, total bytes: 1000, total packets: 10, avg bps: 44, avg pps: 0, avg Bpp: 100
+"""
+class T2(unittest.TestCase):
+    def test_real_nfdump_header(self):
+        a=parse_nfdump_csv(REAL_CSV)
+        self.assertEqual(a[58]["in_bytes"],1000)
+        self.assertEqual(a[84]["out_bytes"],1000)
+    def test_import_nfsen_ng(self):
+        import sqlite3
+        from app.collector import import_nfsen_ng
+        src="/tmp/nfsen-ng-test.sqlite"
+        try: os.remove(src)
+        except OSError: pass
+        c=sqlite3.connect(src)
+        c.execute("CREATE TABLE alert_rules(id INTEGER,name TEXT,threshold INTEGER)")
+        c.execute("INSERT INTO alert_rules VALUES(1,'old-rule',5000)")
+        c.execute("CREATE TABLE saved_filters(id INTEGER,name TEXT,expression TEXT)")
+        c.execute("INSERT INTO saved_filters VALUES(1,'old-filter','src ip 10.0.0.1')")
+        c.commit();c.close()
+        db=DB();db.init()
+        r=import_nfsen_ng(db,src)
+        self.assertGreaterEqual(r["imported"],1)

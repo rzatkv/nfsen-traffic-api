@@ -39,7 +39,9 @@ const state = {
   range: '1h',              // preset key or 'custom'
   customFrom: null,
   customTo: null,
-  autoRefresh: 0,           // seconds, 0 = off
+  autoRefresh: 30,          // live update like nfsen-ng, seconds
+  livePaused: false,
+  lastUpdated: null,
   refreshTimer: null,
   healthTimer: null,
   health: null,
@@ -150,7 +152,7 @@ function asList(data, keys) {
 function ifaceName(iface) {
   if (!iface) return '';
   if (typeof iface === 'string') return iface;
-  return String(iface.name || iface.interface || iface.id || '');
+  return String(iface.interface_name || iface.name || iface.interface || (iface.ifindex!=null?'if'+iface.ifindex:'') || iface.id || '');
 }
 function ifaceSpeedBps(iface) {
   if (!iface || typeof iface === 'string') return 0;
@@ -1175,6 +1177,9 @@ function rangeToolbarHtml(extra) {
     '<span class="spacer"></span>' +
     '<label>Time range <select id="range-select" aria-label="Time range">' + presetOptions + '</select></label>' +
     '<label>Auto-refresh <select id="refresh-select" aria-label="Auto-refresh interval">' + refreshOptions + '</select></label>' +
+    '<button class="btn btn-secondary btn-sm" id="live-pause" type="button">' + (state.livePaused ? 'Resume live' : 'Pause live') + '</button>' +
+    '<span class="muted" id="live-status">' + (state.livePaused ? 'Live paused' : 'Live') +
+    (state.lastUpdated ? ' · Updated ' + esc(fmtTime(state.lastUpdated)) : '') + '</span>' +
     '<button class="btn btn-secondary btn-sm" id="range-refresh" type="button">Refresh now</button>' +
     '</div>';
 }
@@ -1218,15 +1223,25 @@ function wireRangeToolbar(onChange) {
   });
   const btn = $('#range-refresh');
   if (btn) btn.addEventListener('click', () => onChange());
+  const pause = $('#live-pause');
+  if (pause) pause.addEventListener('click', () => {
+    state.livePaused = !state.livePaused;
+    startAutoRefresh(); onChange();
+    toast(state.livePaused ? 'Live update paused.' : 'Live update resumed.', 'ok');
+  });
 }
 function startAutoRefresh() {
   clearInterval(state.refreshTimer);
   state.refreshTimer = null;
-  if (!state.autoRefresh) return;
+  if (!state.autoRefresh || state.livePaused) return;
   state.refreshTimer = setInterval(() => {
-    if (document.hidden) return;
-    if ($('#modal-root').firstChild) return; // never yank the UI under an open modal
-    if (['dashboard', 'explore', 'health', 'interfaces', 'alerts', 'settings'].includes(state.route)) renderRoute(true);
+    if (document.hidden || state.livePaused) return;
+    if ($('#modal-root').firstChild) return;
+    const ae = document.activeElement;
+    if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return;
+    if (['dashboards','dashboard','explore','health','interfaces','daily','alerts','top','conversations'].includes(state.route)) {
+      state.lastUpdated = Date.now(); renderRoute(true);
+    }
   }, state.autoRefresh * 1000);
 }
 
@@ -3307,7 +3322,7 @@ function showApp(user) {
   $('#user-role').textContent = state.user.role || 'viewer';
   $('#user-avatar').textContent = name.slice(0, 1).toUpperCase();
   if (DEMO && state.demoActive) $('#demo-badge').hidden = false;
-  refreshHealth();
+  refreshHealth(); startAutoRefresh();
   clearInterval(state.healthTimer);
   state.healthTimer = setInterval(() => { if (!document.hidden && state.user) refreshHealth(); }, 60000);
   if (!location.hash) location.hash = '#/dashboards';

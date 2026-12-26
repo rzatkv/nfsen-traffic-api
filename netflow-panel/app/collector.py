@@ -18,8 +18,13 @@ def parse_nfdump_csv(text):
     """Parse `nfdump -A inif,outif -o csv` output -> {ifindex: dict}.
     Columns vary by version; locate by header names."""
     lines = [l for l in text.splitlines() if l.strip()]
-    if not lines: return {}
-    header = [h.strip().lower() for h in lines[0].split(",")]
+    # nfdump -q suppresses the header (that was the empty-panel bug:
+    # first data row was taken as header). Find the real header line.
+    hi = next((i for i,l in enumerate(lines)
+               if ("ibyt" in l.lower() or "bytes" in l.lower()) and ("in" in l.lower())), None)
+    if hi is None: return {}
+    header = [h.strip().lower() for h in lines[hi].split(",")]
+    lines = lines[hi:]
     def idx(*names):
         for n in names:
             if n in header: return header.index(n)
@@ -49,7 +54,9 @@ def parse_nfdump_csv(text):
 def file_bucket_ts(name):
     m = re.search(r"nfcapd\.(\d{12})", name)
     if not m: return None
-    dt = datetime.strptime(m.group(1), "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+    # nfcapd filenames are LOCAL time; treating them as UTC put buckets
+    # hours in the future (empty charts in Tehran, UTC+3:30).
+    dt = datetime.strptime(m.group(1), "%Y%m%d%H%M").astimezone()
     return int(dt.timestamp())
 
 def find_files(root=NFLOW_DIR):
@@ -68,10 +75,10 @@ def collect_file(db, path, runner=None):
     if runner is None:
         # Aggregation tags are inif/outif (in/out are only CSV column
         # names; "-A in,out" fails: Unknown aggregation field 'in').
-        r = subprocess.run([NFDUMP, "-r", path, "-A", "inif,outif", "-o", "csv", "-q"],
+        r = subprocess.run([NFDUMP, "-r", path, "-A", "inif,outif", "-o", "csv"],
                            capture_output=True, text=True, timeout=600)
         if r.returncode != 0:  # very old nfdump: fall back to raw rows
-            r = subprocess.run([NFDUMP, "-r", path, "-o", "csv", "-q"],
+            r = subprocess.run([NFDUMP, "-r", path, "-o", "csv"],
                                capture_output=True, text=True, timeout=600)
         if r.returncode != 0:
             raise RuntimeError(f"nfdump failed for {name}: {r.stderr[:300]}")
@@ -267,11 +274,76 @@ def sync_interfaces(db):
     if db.sqlite: db.conn.commit()
     return n
 
+def repair_future_buckets(db):
+    off = int(datetime.now().astimezone().utcoffset().total_seconds())
+    if not off: return 0
+    rows = db.all("SELECT * FROM buckets WHERE bucket_ts > ?", (now()+600,))
+    for r in rows:
+        db.q("DELETE FROM buckets WHERE bucket_ts=? AND ifindex=?", (r["bucket_ts"], r["ifindex"]))
+        db.q("""INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+                ON DUPLICATE KEY UPDATE in_bytes=in_bytes+VALUES(in_bytes),
+                out_bytes=out_bytes+VALUES(out_bytes),in_packets=in_packets+VALUES(in_packets),
+                out_packets=out_packets+VALUES(out_packets),flows=flows+VALUES(flows)"""
+             if not db.sqlite else
+             """INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(bucket_ts,ifindex) DO UPDATE SET
+                in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,
+                in_packets=in_packets+excluded.in_packets,out_packets=out_packets+excluded.out_packets,
+                flows=flows+excluded.flows""",
+             (r["bucket_ts"]-off, r["ifindex"], r["in_bytes"], r["out_bytes"],
+              r["in_packets"], r["out_packets"], r["flows"]))
+    db.q("UPDATE collected_files SET bucket_ts=bucket_ts-? WHERE bucket_ts > ?", (off, now()+600))
+    if db.sqlite: db.conn.commit()
+    return len(rows)
+
+NFSEN_NG_SQLITE = os.environ.get("NFSEN_NG_SQLITE",
+    "/var/www/html/nfsen-ng/backend/settings/nfsen-ng.sqlite")
+
+def import_nfsen_ng(db, path=None):
+    """Import nfsen-ng existing DB/history: settings SQLite (sources,
+    alerts, filters) + interface metadata. Traffic history itself is
+    the nfcapd files, backfilled by collect over all files. Idempotent,
+    source read-only, never deleted."""
+    path = path or NFSEN_NG_SQLITE
+    if not os.path.isfile(path): return {"imported": 0, "note": "no nfsen-ng sqlite"}
+    import sqlite3
+    n = 0
+    try:
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        src.row_factory = sqlite3.Row
+        tables = [r[0] for r in src.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")]
+        for t in tables:
+            cols = [r[1].lower() for r in src.execute(f"PRAGMA table_info({t})")]
+            rows = src.execute(f"SELECT * FROM {t} LIMIT 5000").fetchall()
+            for r in rows:
+                d = {k.lower(): r[k] for k in r.keys()}
+                name = d.get("name") or d.get("title") or ""
+                if "alert" in t and name:
+                    if not db.one("SELECT id FROM alert_rules WHERE name=?", (str(name),)):
+                        db.q("INSERT INTO alert_rules(name,metric,threshold,cooldown_min,active) VALUES (?,?,?,?,1)",
+                             (str(name), str(d.get("metric") or "bytes"),
+                              int(float(d.get("threshold") or 0)), 15)); n += 1
+                elif ("filter" in t or "profile" in t) and name:
+                    expr = d.get("expression") or d.get("filter") or d.get("query") or ""
+                    if expr and not db.one("SELECT id FROM saved_filters WHERE name=?", (str(name),)):
+                        db.q("INSERT INTO saved_filters(user_id,name,expression) VALUES (1,?,?)",
+                             (str(name), str(expr))); n += 1
+        src.close()
+    except Exception as e:
+        return {"imported": n, "note": str(e)}
+    sync_interfaces(db)
+    if db.sqlite: db.conn.commit()
+    return {"imported": n, "tables": tables}
+
 def main():
     db = DB(); db.init()
-    db.q("""DELETE FROM collected_files WHERE collected_at < ?
-            AND bucket_ts NOT IN (SELECT DISTINCT bucket_ts FROM buckets)""",
-         (RECOLLECT_BEFORE,))
+    # Repair: files marked collected while parser returned empty, and
+    # future-dated buckets from the old UTC filename bug.
+    db.q("""DELETE FROM collected_files
+            WHERE bucket_ts NOT IN (SELECT DISTINCT bucket_ts FROM buckets)""")
+    repair_future_buckets(db)
+    import_nfsen_ng(db)
     done = 0
     for f in find_files():
         if collect_file(db, f) == "done": done += 1
