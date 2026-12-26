@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
 from .db import DB, hash_password, check_password, sha256, now
-from .collector import db_size_report, health
+from .collector import db_size_report, health, interfaces_env_names
 
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 db = None
@@ -35,6 +35,9 @@ def interfaces():
                 "interface_name": r["ifname"], "description": r["description"] or ""}
     except Exception:
         pass
+    for idx, d in interfaces_env_names().items():
+        if merged.get(idx, {}).get("interface_name", "").startswith("if") or idx not in merged:
+            merged[idx] = d
     try:
         st, body = nfsen_api("/api/v1/interfaces")
         for r in (body.get("interfaces") or []) if isinstance(body, dict) else []:
@@ -140,6 +143,38 @@ def import_previous_key():
         if db.sqlite: db.conn.commit()
 
 
+def parse_flow_csv(text):
+    """Parse real nfdump -o csv output. Header uses abbreviated names:
+    ts,te,td,sa,da,sp,dp,pr,flg,fwd,stos,ipkt,ibyt,opkt,obyt,in,out,srcas,dstas
+    (aggregated output may add fl). Summary lines are skipped."""
+    lines=[l for l in text.splitlines() if l.strip()]
+    hi=next((i for i,l in enumerate(lines)
+             if ("ibyt" in l.lower() or "bytes" in l.lower()) and "," in l), None)
+    if hi is None: return []
+    hdr=[h.strip().lower() for h in lines[hi].split(",")]
+    def col(d,*names):
+        for n in names:
+            if d.get(n) not in (None,""): return d[n]
+        return ""
+    rows=[]
+    for line in lines[hi+1:]:
+        if line.lower().startswith("summary"): continue
+        parts=line.split(",")
+        if len(parts) < len(hdr): continue
+        d=dict(zip(hdr,parts))
+        try:
+            b=int(float(col(d,"ibyt","bytes","octets") or 0))
+            pk=int(float(col(d,"ipkt","packets") or 0))
+            fl=int(float(col(d,"fl","flows") or 1))
+        except ValueError:
+            continue
+        rows.append({"key":col(d,"sa","srcip","src"),"src":col(d,"sa","srcip","src"),
+            "dst":col(d,"da","dstip","dst"),"srcport":col(d,"sp","srcport"),
+            "dstport":col(d,"dp","dstport"),"proto":col(d,"pr","proto"),
+            "srcas":col(d,"srcas"),"dstas":col(d,"dstas"),"ts":col(d,"ts"),
+            "bytes":b,"packets":pk,"flows":fl})
+    return rows
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_json(self, obj, code=200, cookie=None):
@@ -176,10 +211,17 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"error": "admin only"}, 403); return None
         return u
 
-    def do_GET(self): self.route("GET")
-    def do_POST(self): self.route("POST")
-    def do_PUT(self): self.route("PUT")
-    def do_DELETE(self): self.route("DELETE")
+    def _safe(self, method):
+        try:
+            self.route(method)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            try: self.send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+            except Exception: pass
+    def do_GET(self): self._safe("GET")
+    def do_POST(self): self._safe("POST")
+    def do_PUT(self): self._safe("PUT")
+    def do_DELETE(self): self._safe("DELETE")
 
     def route(self, method):
         p = urlparse(self.path); path, q = p.path, parse_qs(p.query)
@@ -299,25 +341,30 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"rows": rows})
         if path == "/api/usage":
             gran = qv("granularity", "day")
+            frm, to = qv("from","1970-01-01"), qv("to","2999-01-01")
             if gran == "hour":
-                # Hourly detail from the hourly rollup (400d); current incomplete
-                # hour still comes from raw buckets. Daily/monthly/yearly
-                # below derive from daily (kept forever).
                 cur_hour = (now() // 3600) * 3600
-                rows = db.all("""SELECT strftime('%Y-%m-%d %H:00',hour_ts,'unixepoch') period,ifindex,
-                    in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
-                    UNION ALL
-                    SELECT strftime('%Y-%m-%d %H:00',bucket_ts,'unixepoch'),ifindex,
-                    SUM(in_bytes),SUM(out_bytes),SUM(in_bytes+out_bytes),SUM(flows)
-                    FROM buckets WHERE bucket_ts>=? GROUP BY 1,2 ORDER BY period,ifindex"""
-                    if db.sqlite else
-                    """SELECT DATE_FORMAT(FROM_UNIXTIME(hour_ts),'%Y-%m-%d %H:00') period,ifindex,
-                    in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
-                    UNION ALL
-                    SELECT DATE_FORMAT(FROM_UNIXTIME(bucket_ts),'%Y-%m-%d %H:00'),ifindex,
-                    SUM(in_bytes),SUM(out_bytes),SUM(in_bytes+out_bytes),SUM(flows)
-                    FROM buckets WHERE bucket_ts>=? GROUP BY 1,2 ORDER BY period,ifindex""",
-                    (cur_hour,))
+                if db.sqlite:
+                    rows = db.all("""SELECT period,ifindex,SUM(in_bytes) in_bytes,
+                        SUM(out_bytes) out_bytes,SUM(total_bytes) total_bytes,SUM(flows) flows FROM (
+                        SELECT strftime('%Y-%m-%d %H:00',hour_ts,'unixepoch') period,ifindex,
+                        in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
+                        UNION ALL
+                        SELECT strftime('%Y-%m-%d %H:00',bucket_ts,'unixepoch'),ifindex,
+                        in_bytes,out_bytes,in_bytes+out_bytes,flows
+                        FROM buckets WHERE bucket_ts>=?) GROUP BY period,ifindex
+                        ORDER BY period,ifindex""", (cur_hour,))
+                else:
+                    rows = db.all("""SELECT period,ifindex,SUM(in_bytes) in_bytes,
+                        SUM(out_bytes) out_bytes,SUM(total_bytes) total_bytes,SUM(flows) flows FROM (
+                        SELECT DATE_FORMAT(FROM_UNIXTIME(hour_ts),'%Y-%m-%d %H:00') period,ifindex,
+                        in_bytes,out_bytes,in_bytes+out_bytes total_bytes,flows FROM hourly
+                        UNION ALL
+                        SELECT DATE_FORMAT(FROM_UNIXTIME(bucket_ts),'%Y-%m-%d %H:00'),ifindex,
+                        in_bytes,out_bytes,in_bytes+out_bytes,flows
+                        FROM buckets WHERE bucket_ts>=?) u GROUP BY period,ifindex
+                        ORDER BY period,ifindex""", (cur_hour,))
+                rows=[r for r in rows if frm <= str(r["period"])[:10] <= to]
             else:
                 fmt = {"day":"%Y-%m-%d","month":"%Y-%m","year":"%Y"}.get(gran,"%Y-%m-%d")
                 rows = db.all(f"""SELECT DATE_FORMAT(day,'{fmt}') period,ifindex,
@@ -329,7 +376,7 @@ class H(BaseHTTPRequestHandler):
                     SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes,
                     SUM(in_bytes+out_bytes) total_bytes,SUM(flows) flows
                     FROM daily WHERE day BETWEEN ? AND ? GROUP BY period,ifindex ORDER BY period,ifindex""",
-                    (qv("from","1970-01-01"), qv("to","2999-01-01")))
+                    (frm, to))
             names = {i["ifindex"]: i["interface_name"] for i in interfaces()}
             for r in rows:
                 r["interface"] = names.get(r["ifindex"], f"if{r['ifindex']}")
@@ -361,48 +408,69 @@ class H(BaseHTTPRequestHandler):
         return self.send_json({"error": "not found"}, 404)
 
     def nfdump_query(self, path, qv):
-        from .collector import find_files, NFLOW_DIR
-        files = find_files()[-20:]
+        from .collector import find_files
+        files = find_files()[-10:]
         if not files:
             return self.send_json({"rows":[], "summary":{"files":0}, "note":"no capture files"})
-        limit = min(1000, max(1, int(qv("limit","50"))))
-        cache_key = (path, qv("stat",""), qv("filter",""), limit, files[-1])
+        limit = min(1000, max(1, int(qv("limit","50") or 50)))
+        stat = qv("stat","srcip")
+        cache_key = (path, stat, qv("filter",""), limit, files[-1])
         hit = _NFDUMP_CACHE.get(cache_key)
         if hit and time.time() - hit[0] < 180:
             return self.send_json(hit[1])
-        stat = qv("stat","srcip")
         agg = {"srcip":"srcip","dstip":"dstip","srcport":"srcport","dstport":"dstport",
                "proto":"proto","srcas":"srcas","dstas":"dstas"}.get(stat,"srcip")
         if path == "/api/conversations": agg = "srcip,dstip"
-        cmd = ["nfdump","-R",files[0]+":"+files[-1],"-A",agg,"-o","csv","-n",str(limit)]
         filt = qv("filter","")
-        if path == "/api/flows":
-            cmd = ["nfdump","-R",files[0]+":"+files[-1],"-o","csv","-n",str(limit)]
-            if filt:
-                if not re.fullmatch(r"[A-Za-z0-9 ._:/()<>!=+-]+", filt):
-                    return self.send_json({"error":"invalid filter"},400)
-                cmd.append(filt)
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        except Exception as e:
-            return self.send_json({"rows":[],"summary":{"files":len(files)},"note":f"nfdump unavailable: {e}"})
-        lines=[l for l in r.stdout.splitlines() if l.strip()]
-        rows=[]
-        if lines:
-            hdr=[h.strip().lower() for h in lines[0].split(",")]
-            for line in lines[1:limit+1]:
-                parts=line.split(",")
-                d=dict(zip(hdr,parts))
-                rows.append({"key":d.get(agg.split(",")[0],parts[0] if parts else ""),
-                    "src":d.get("srcip",""),"dst":d.get("dstip",""),
-                    "srcport":d.get("srcport",""),"dstport":d.get("dstport",""),
-                    "proto":d.get("proto",""),"ts":d.get("ts",""),
-                    "bytes":int(float(d.get("bytes",0) or 0)),
-                    "packets":int(float(d.get("packets",0) or 0)),
-                    "flows":int(float(d.get("flows",1) or 1))})
+        if path == "/api/flows" and filt and not re.fullmatch(r"[A-Za-z0-9 ._:/()<>!=+-]+", filt):
+            return self.send_json({"error":"invalid filter"},400)
+        # NOTE: "-R /full/path/file1:/full/path/file2" is invalid nfdump
+        # syntax (range is dir/file1:file2, same dir) and silently
+        # returned zero rows; files also span day directories. Scan
+        # each file with -r and aggregate here.
+        merged = {}
+        raw_rows = []
+        errors = []
+        for f in files:
+            if path == "/api/flows":
+                cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-o","csv","-n",str(limit)]
+                if filt: cmd.append(filt)
+            else:
+                cmd = [os.environ.get("NFDUMP_BIN","nfdump"),"-r",f,"-A",agg,"-o","csv","-n",str(limit)]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            except Exception as e:
+                errors.append(str(e)); continue
+            if r.returncode != 0:
+                errors.append((r.stderr or "nfdump failed")[:200]); continue
+            for row in parse_flow_csv(r.stdout):
+                if path == "/api/flows":
+                    raw_rows.append(row); continue
+                if path == "/api/conversations":
+                    key = (row["src"], row["dst"])
+                elif agg == "srcip": key = row["src"]
+                elif agg == "dstip": key = row["dst"]
+                elif agg == "srcport": key = row["srcport"]
+                elif agg == "dstport": key = row["dstport"]
+                elif agg == "proto": key = row["proto"]
+                elif agg == "srcas": key = row["srcas"]
+                else: key = row["dstas"]
+                if key in ("", ("","")): continue
+                m = merged.setdefault(key, {"key": key if isinstance(key,str) else key[0],
+                    "src": row["src"], "dst": row["dst"], "srcport": row["srcport"],
+                    "dstport": row["dstport"], "proto": row["proto"], "ts": row["ts"],
+                    "bytes":0, "packets":0, "flows":0})
+                m["bytes"] += row["bytes"]; m["packets"] += row["packets"]
+                m["flows"] += row["flows"]
+        rows = raw_rows if path == "/api/flows" else list(merged.values())
         rows.sort(key=lambda x:-x["bytes"])
+        rows = rows[:limit]
         payload = {"rows":rows,"summary":{"files":len(files),
-            "total_bytes":sum(r["bytes"] for r in rows)}}
+            "total_bytes":sum(r["bytes"] for r in rows),
+            "total_packets":sum(r["packets"] for r in rows),
+            "total_flows":sum(r["flows"] for r in rows)}}
+        if errors and not rows:
+            payload["note"] = "nfdump error: " + errors[0]
         _NFDUMP_CACHE.clear(); _NFDUMP_CACHE[cache_key] = (time.time(), payload)
         return self.send_json(payload)
 

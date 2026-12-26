@@ -101,3 +101,73 @@ class T4(unittest.TestCase):
         self.assertIn("dropped_flows", h)
         self.assertIn("uptime_seconds", h)
         self.assertTrue(h["version"])
+
+class T5(unittest.TestCase):
+    def test_parse_flow_csv_real_header(self):
+        from app.server import parse_flow_csv
+        rows = parse_flow_csv(REAL_CSV)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["src"], "10.0.0.1")
+        self.assertEqual(rows[0]["dst"], "10.0.0.2")
+        self.assertEqual(rows[0]["bytes"], 1000)
+        self.assertEqual(rows[0]["packets"], 10)
+    def test_all_endpoints_with_fixture(self):
+        import json, threading, urllib.request, urllib.error
+        from http.server import ThreadingHTTPServer
+        from app import server
+        from app.db import hash_password
+        db = DB(); db.init(); server.db = db
+        if not db.one("SELECT id FROM users WHERE username='t5'"):
+            db.q("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)",
+                 ("t5", hash_password("password123"), "admin", 0))
+        ts = 4102444800
+        db.q("INSERT OR REPLACE INTO buckets VALUES (?,?,?,?,?,?,?)", (ts,58,180000000,90000000,1000,500,100))
+        db.q("INSERT OR REPLACE INTO daily VALUES (?,?,?,?,?,?,?)", ("2100-01-01",58,180000000,90000000,1000,500,100))
+        db.q("INSERT OR REPLACE INTO hourly VALUES (?,?,?,?,?,?,?)", (ts,58,180000000,90000000,1000,500,100))
+        if db.sqlite: db.conn.commit()
+        # fake nfdump + capture files in two day dirs
+        import app.collector as c
+        base = tempfile.mkdtemp()
+        for day, name in [("2100/01/01","nfcapd.210001010000"),("2100/01/02","nfcapd.210001020000")]:
+            os.makedirs(os.path.join(base,day), exist_ok=True)
+            open(os.path.join(base,day,name),"w").write("x")
+        fake = os.path.join(base,"nfdump")
+        open(fake,"w").write("#!/bin/sh\ncat <<'EOF'\n"+REAL_CSV+"EOF\n")
+        os.chmod(fake,0o755)
+        old_dir, old_bin = c.NFLOW_DIR, os.environ.get("NFDUMP_BIN")
+        c.NFLOW_DIR = base; os.environ["NFDUMP_BIN"] = fake
+        server._NFDUMP_CACHE.clear()
+        httpd = ThreadingHTTPServer(("127.0.0.1",0), server.H)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever,daemon=True).start()
+        try:
+            def req(path, data=None, cookie=None):
+                r = urllib.request.Request(f"http://127.0.0.1:{port}"+path,
+                    data=json.dumps(data).encode() if data else None,
+                    headers={"Content-Type":"application/json",**( {"Cookie":cookie} if cookie else {})})
+                try:
+                    with urllib.request.urlopen(r,timeout=10) as resp:
+                        return resp.status, json.loads(resp.read() or b"{}"), resp.headers.get("Set-Cookie","")
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read() or b"{}"), ""
+            st,body,cookie = req("/api/auth/login",{"username":"t5","password":"password123"})
+            self.assertEqual(st,200)
+            cookie = cookie.split(";")[0]
+            for path in ["/api/me","/api/live","/api/interfaces","/api/series",
+                         "/api/daily","/api/usage?granularity=hour","/api/usage?granularity=day",
+                         "/api/usage?granularity=month","/api/usage?granularity=year",
+                         "/api/top?stat=srcip&limit=25","/api/flows?limit=50",
+                         "/api/conversations?limit=25","/api/alerts","/api/sources",
+                         "/api/db-size","/api/settings","/api/filters","/api/alert-rules",
+                         "/api/dashboards","/api/users","/api/keys","/api/health"]:
+                st,body,_ = req(path,cookie=cookie)
+                self.assertEqual(st,200,f"{path}: {body}")
+                if path.startswith(("/api/top","/api/flows","/api/conversations")):
+                    self.assertGreaterEqual(len(body["rows"]),1,path)
+                    self.assertGreater(body["rows"][0]["bytes"],0,path)
+                if path.startswith("/api/usage"):
+                    self.assertGreaterEqual(len(body["rows"]),1,path)
+        finally:
+            httpd.shutdown(); c.NFLOW_DIR = old_dir
+            if old_bin: os.environ["NFDUMP_BIN"]=old_bin
+            else: os.environ.pop("NFDUMP_BIN",None)

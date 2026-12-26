@@ -47,7 +47,7 @@ const state = {
   health: null,
   exploreInterface: '',
   exploreMetric: 'bytes',   // bytes | packets | flows
-  dailyFrom: '',
+  dailyFrom: '', dailyGran: 'day',
   dailyTo: '',
   topStat: 'srcip', topLimit: 25, topResult: null, topSort: { key: 'bytes', dir: -1 },
   flowsFilter: '', flowsLimit: 50, flowsResult: null, flowsSort: { key: 'bytes', dir: -1 },
@@ -2035,7 +2035,7 @@ async function viewInterfaces(main, seq) {
     kpi('Total sent', fmtBytes(list.reduce((s, i) => s + num(i.out_bytes), 0)), 'all interfaces, all time') +
     '</div>' +
     '<div class="table-wrap"><table class="data"><thead><tr><th>Interface name</th><th>ifIndex</th>' +
-    '<th>Description</th><th>Status</th><th class="num">Download speed</th><th class="num">Upload speed</th>' +
+    '<th>Description</th><th>Status</th><th class="num">In speed</th><th class="num">Out speed</th>' +
     '<th class="num">Received</th><th class="num">Sent</th><th>Last seen</th><th></th></tr></thead><tbody>' +
     list.map((i) => {
       const name = ifaceName(i);
@@ -2044,8 +2044,8 @@ async function viewInterfaces(main, seq) {
         '<td class="mono">' + esc(i.ifindex != null ? i.ifindex : '—') + '</td>' +
         '<td>' + esc(i.description || '—') + '</td>' +
         '<td><span class="badge ' + (status === 'up' ? 'badge-ok' : 'badge-err') + '">' + esc(status) + '</span></td>' +
-         '<td class="num"><strong>' + esc(fmtBps(num(i.download_bps != null ? i.download_bps : i.out_bps))) + '</strong></td>' +
-        '<td class="num"><strong>' + esc(fmtBps(num(i.upload_bps != null ? i.upload_bps : i.in_bps))) + '</strong></td>' +
+         '<td class="num"><strong>' + esc(fmtBps(num(i.in_bps))) + '</strong></td>' +
+        '<td class="num"><strong>' + esc(fmtBps(num(i.out_bps))) + '</strong></td>' +
         '<td class="num">' + esc(fmtBytes(i.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtBytes(i.out_bytes)) + '</td>' +
         '<td>' + esc(i.last_seen ? fmtDateTimeFull(i.last_seen) : '—') + '</td>' +

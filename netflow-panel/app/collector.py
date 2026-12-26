@@ -59,7 +59,8 @@ def file_bucket_ts(name):
     dt = datetime.strptime(m.group(1), "%Y%m%d%H%M").astimezone()
     return int(dt.timestamp())
 
-def find_files(root=NFLOW_DIR):
+def find_files(root=None):
+    root = root or NFLOW_DIR
     found = []
     for dirpath, _, files in os.walk(root):
         for f in files:
@@ -308,6 +309,28 @@ def db_size_report(db):
 
 RECOLLECT_BEFORE = 1798282800  # 2026-12-26 fix: files marked collected with empty agg
 
+def interfaces_env_names():
+    """Names from /etc/nfsen-ng-interfaces.env (nfsen-traffic-api fallback)."""
+    out={}
+    env={}
+    try:
+        for line in open(os.environ.get("INTERFACES_ENV","/etc/nfsen-ng-interfaces.env")):
+            line=line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k,v=line.split("=",1); env[k.strip()]=v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    raw=env.get("NFSEN_INTERFACES","")
+    for part in re.split(r"[;\n]", raw):
+        bits=[b.strip() for b in part.split(":")]
+        # router:ifindex:ifname:description (description may contain ':')
+        if len(bits)>=3 and bits[1].isdigit():
+            out[int(bits[1])]={"router_name":bits[0] or "Cisco7606",
+                "ifindex":int(bits[1]),"interface_name":bits[2],
+                "description":":".join(bits[3:])}
+    return out
+
+
 def sync_interfaces(db):
     n = 0
     try:
@@ -331,6 +354,20 @@ def sync_interfaces(db):
                     updated_at=excluded.updated_at""",
                  (int(r["ifindex"]), r["router_name"] or "Cisco7606", r["ifname"],
                   r["description"] or "", now()))
+            n += 1
+    except Exception:
+        pass
+    try:
+        for idx, d in interfaces_env_names().items():
+            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE interface_name=VALUES(interface_name),
+                    description=VALUES(description),updated_at=VALUES(updated_at)"""
+                 if not db.sqlite else
+                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                    ON CONFLICT(ifindex) DO UPDATE SET
+                    interface_name=excluded.interface_name,
+                    description=excluded.description,updated_at=excluded.updated_at""",
+                 (idx, d["router_name"], d["interface_name"], d["description"], now()))
             n += 1
     except Exception:
         pass
