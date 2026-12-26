@@ -14,14 +14,10 @@ _NFDUMP_CACHE = {}
 
 def interfaces():
     merged = {}
-    manual_rows = {}
     try:
         for r in db.all("SELECT * FROM interfaces_meta ORDER BY ifindex"):
             merged[int(r["ifindex"])] = {"router_name": r["router_name"], "ifindex": int(r["ifindex"]),
-                "interface_name": r["interface_name"], "description": r["description"] or "",
-                "manual": bool(r.get("manual"))}
-            if r.get("manual"):
-                manual_rows[int(r["ifindex"])] = dict(merged[int(r["ifindex"])])
+                "interface_name": r["interface_name"], "description": r["description"] or ""}
     except Exception:
         pass
     try:
@@ -52,8 +48,6 @@ def interfaces():
                     "interface_name": name, "description": r.get("description") or ""}
     except Exception:
         pass
-    for idx, d in manual_rows.items():
-        merged[idx] = d
     for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
         merged.setdefault(int(r["ifindex"]), {"router_name": "Cisco7606", "ifindex": int(r["ifindex"]),
             "interface_name": f"if{r['ifindex']}", "description": ""})
@@ -94,8 +88,8 @@ def device_totals():
     traffic entering and leaving, hence always equal. Correct totals:
       throughput_bps = one-way device throughput (nfsen-ng total)
       ingress_bps / egress_bps = aggregate in / out over all ports
-      combined_bps = ingress+egress (traffic handled by all ports;
-                     counts each flow twice, in + out)
+      combined_bps = throughput (kept for compatibility; in+out
+                     would count every flow twice)
     Per-interface download/upload keep customer-view semantics."""
     row = db.one("SELECT MAX(bucket_ts) m FROM buckets")
     ts = row["m"] if row else None
@@ -110,7 +104,7 @@ def device_totals():
             "upload_bps": in_bps, "download_bps": out_bps,
             "throughput_bps": max(in_bps, out_bps),
             "ingress_bps": in_bps, "egress_bps": out_bps,
-            "combined_bps": in_bps + out_bps}
+            "combined_bps": max(in_bps, out_bps)}
 
 def _env_file(path):
     out={}
@@ -307,8 +301,6 @@ class H(BaseHTTPRequestHandler):
               "total_in_bytes":int((tot or {}).get("i") or 0),
               "total_out_bytes":int((tot or {}).get("o") or 0), "device": device_totals()})
         if path == "/api/interfaces": return self.send_json({"interfaces": interfaces(), "device": device_totals()})
-        if path.startswith("/api/interface-meta"):
-            return self.crud_interface_meta(method, path, qv, u)
         if path == "/api/alerts":
             return self.send_json({"alerts": db.all(
                 "SELECT * FROM alerts ORDER BY started_at DESC LIMIT 50")})
@@ -407,8 +399,6 @@ class H(BaseHTTPRequestHandler):
             return self.crud_simple(method, path, u)
         if path.startswith("/api/dashboards"):
             return self.crud_dashboards(method, path, u)
-        if path.startswith("/api/devices"):
-            return self.crud_devices(method, path, u)
         if path.startswith("/api/users"):
             if not self.require(admin=True): return
             return self.crud_users(method, path)
@@ -416,59 +406,6 @@ class H(BaseHTTPRequestHandler):
             if not self.require(admin=True): return
             return self.crud_keys(method, path)
         return self.send_json({"error": "not found"}, 404)
-
-    def crud_interface_meta(self, method, path, qv, u):
-        """Interface metadata CRUD: ifIndex + name + description.
-        Manual rows (manual=1) win over every automatic source and are
-        never overwritten by the collector sync."""
-        parts = path.split("/")
-        if method == "GET":
-            rows = interfaces()
-            term = (qv("q", "") or "").strip().lower()
-            if term:
-                rows = [r for r in rows if term in str(r["ifindex"])
-                        or term in (r.get("interface_name") or "").lower()
-                        or term in (r.get("description") or "").lower()
-                        or term in (r.get("router_name") or "").lower()]
-            return self.send_json({"interfaces": rows})
-        if u["role"] != "admin":
-            return self.send_json({"error": "admin only"}, 403)
-        if method == "DELETE":
-            try: idx = int(parts[3])
-            except Exception: return self.send_json({"error": "invalid ifIndex"}, 400)
-            db.q("DELETE FROM interfaces_meta WHERE ifindex=?", (idx,))
-            if db.sqlite: db.conn.commit()
-            return self.send_json({"ok": True})
-        b = self.body()
-        try:
-            idx = int(parts[3]) if method == "PUT" and len(parts) > 3 else int(b.get("ifindex"))
-        except Exception:
-            return self.send_json({"error": "ifIndex must be a number"}, 400)
-        name = str(b.get("interface_name") or b.get("name") or "").strip()
-        desc = str(b.get("description") or "").strip()
-        router = str(b.get("router_name") or "Cisco7606").strip() or "Cisco7606"
-        if idx < 1 or idx > 2147483647:
-            return self.send_json({"error": "ifIndex out of range"}, 400)
-        if not name:
-            return self.send_json({"error": "interface name is required"}, 400)
-        if len(name) > 255 or len(desc) > 512 or len(router) > 128:
-            return self.send_json({"error": "value too long"}, 400)
-        exists = db.one("SELECT ifindex FROM interfaces_meta WHERE ifindex=?", (idx,))
-        if method == "POST" and exists and not b.get("overwrite"):
-            return self.send_json({"error": f"ifIndex {idx} already exists; edit it instead"}, 409)
-        db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at,manual)
-                VALUES (?,?,?,?,?,1)
-                ON DUPLICATE KEY UPDATE router_name=VALUES(router_name),
-                interface_name=VALUES(interface_name),description=VALUES(description),
-                updated_at=VALUES(updated_at),manual=1""" if not db.sqlite else
-             """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at,manual)
-                VALUES (?,?,?,?,?,1)
-                ON CONFLICT(ifindex) DO UPDATE SET router_name=excluded.router_name,
-                interface_name=excluded.interface_name,description=excluded.description,
-                updated_at=excluded.updated_at,manual=1""",
-             (idx, router, name, desc, now()))
-        if db.sqlite: db.conn.commit()
-        return self.send_json({"ok": True, "ifindex": idx}, 201 if method == "POST" else 200)
 
     def nfdump_query(self, path, qv):
         from .collector import find_files
@@ -578,81 +515,18 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"dashboards": rows})
         b = self.body()
         if method == "POST":
-            cur = db.q("INSERT INTO dashboards(user_id,name,panels,updated_at,device) VALUES (?,?,?,?,?)",
-                       (u["id"], b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now(),
-                        str(b.get("device") or "")[:128]))
+            cur = db.q("INSERT INTO dashboards(user_id,name,panels,updated_at) VALUES (?,?,?,?)",
+                       (u["id"], b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now()))
             if db.sqlite: db.conn.commit()
             return self.send_json({"id": cur.lastrowid}, 201)
         did = int(parts[3])
         if method == "PUT":
-            cur = db.one("SELECT device FROM dashboards WHERE id=? AND user_id=?", (did, u["id"])) or {}
-            db.q("UPDATE dashboards SET name=?,panels=?,updated_at=?,device=? WHERE id=? AND user_id=?",
-                 (b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now(),
-                  str(b["device"])[:128] if b.get("device") is not None else (cur.get("device") or ""),
-                  did, u["id"]))
+            db.q("UPDATE dashboards SET name=?,panels=?,updated_at=? WHERE id=? AND user_id=?",
+                 (b.get("name", "Dashboard"), json.dumps(b.get("panels", [])), now(), did, u["id"]))
         elif method == "DELETE":
             db.q("DELETE FROM dashboards WHERE id=? AND user_id=?", (did, u["id"]))
         if db.sqlite: db.conn.commit()
         return self.send_json({"ok": True})
-
-    def crud_devices(self, method, path, u):
-        """Connected flow-exporter devices, configurable graphically
-        after install (no config files). Dashboards reference a device
-        by name, so each device can have its own dashboards."""
-        parts = path.split("/")
-        if method == "GET":
-            rows = db.all("SELECT * FROM devices ORDER BY id")
-            ifaces = interfaces()
-            for r in rows:
-                mine = [i for i in ifaces if (i.get("router_name") or "") == r["name"]]
-                r["interfaces"] = len(mine)
-                r["dashboards"] = (db.one(
-                    "SELECT COUNT(*) c FROM dashboards WHERE device=?", (r["name"],)) or {}).get("c", 0)
-                r["connected"] = bool(r["active"]) and len(mine) > 0
-                r["status"] = "connected" if r["connected"] else ("disabled" if not r["active"] else "configured")
-            return self.send_json({"devices": rows})
-        if u["role"] != "admin":
-            return self.send_json({"error": "admin only"}, 403)
-        if method == "DELETE":
-            try: did = int(parts[3])
-            except Exception: return self.send_json({"error": "invalid device id"}, 400)
-            db.q("DELETE FROM devices WHERE id=?", (did,))
-            if db.sqlite: db.conn.commit()
-            return self.send_json({"ok": True})
-        b = self.body()
-        name = str(b.get("name") or "").strip()
-        ip = str(b.get("ip") or "").strip()
-        flow_dir = str(b.get("flow_dir") or "").strip()
-        desc = str(b.get("description") or "").strip()
-        try: port = int(b.get("udp_port") or 9996)
-        except Exception: return self.send_json({"error": "UDP port must be a number"}, 400)
-        if not name:
-            return self.send_json({"error": "device name is required"}, 400)
-        if len(name) > 128 or len(ip) > 64 or len(flow_dir) > 512 or len(desc) > 512:
-            return self.send_json({"error": "value too long"}, 400)
-        if ip and not re.fullmatch(r"[0-9A-Za-z.:_-]+", ip):
-            return self.send_json({"error": "invalid IP / hostname"}, 400)
-        if flow_dir and not flow_dir.startswith("/"):
-            return self.send_json({"error": "capture directory must be an absolute path"}, 400)
-        if port < 1 or port > 65535:
-            return self.send_json({"error": "UDP port out of range"}, 400)
-        active = int(b.get("active", 1) or 0)
-        try:
-            if method == "POST":
-                cur = db.q("""INSERT INTO devices(name,ip,flow_dir,udp_port,description,active,created_at,updated_at)
-                              VALUES (?,?,?,?,?,?,?,?)""",
-                           (name, ip, flow_dir, port, desc, active, now(), now()))
-                did = cur.lastrowid
-            else:
-                did = int(parts[3])
-                db.q("""UPDATE devices SET name=?,ip=?,flow_dir=?,udp_port=?,description=?,active=?,updated_at=?
-                        WHERE id=?""", (name, ip, flow_dir, port, desc, active, now(), did))
-        except Exception as e:
-            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-                return self.send_json({"error": f"device '{name}' already exists"}, 409)
-            raise
-        if db.sqlite: db.conn.commit()
-        return self.send_json({"ok": True, "id": did}, 201 if method == "POST" else 200)
 
     def crud_users(self, method, path):
         parts = path.split("/")

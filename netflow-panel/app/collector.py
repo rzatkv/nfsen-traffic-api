@@ -88,6 +88,27 @@ def collect_file(db, path, runner=None):
         text = runner(path)
     agg = parse_nfdump_csv(text)
     day = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+    # Atomic per file: buckets/daily use +=, so a crash or timeout
+    # mid-file followed by a retry used to double-count the partial
+    # rows (inflated totals on every interface). One transaction:
+    # either the whole file + its collected marker land, or nothing.
+    if not db.sqlite:
+        db.q("START TRANSACTION")
+    try:
+        _collect_agg(db, ts, day, agg)
+        db.q("INSERT INTO collected_files VALUES (?,?,?)", (name, ts, now()))
+        if db.sqlite: db.conn.commit()
+        else: db.q("COMMIT")
+    except Exception:
+        try:
+            if db.sqlite: db.conn.rollback()
+            else: db.q("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    return "done"
+
+def _collect_agg(db, ts, day, agg):
     for ifindex, d in agg.items():
         db.q("""INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE in_bytes=in_bytes+VALUES(in_bytes),
@@ -111,9 +132,6 @@ def collect_file(db, path, runner=None):
                 in_packets=in_packets+excluded.in_packets,out_packets=out_packets+excluded.out_packets,
                 flows=flows+excluded.flows""",
              (day, ifindex, d["in_bytes"], d["out_bytes"], d["in_packets"], d["out_packets"], d["flows"]))
-    db.q("INSERT INTO collected_files VALUES (?,?,?)", (name, ts, now()))
-    if db.sqlite: db.conn.commit()
-    return "done"
 
 def _nfcapd_proc():
     """(pid, uptime_seconds) of the running nfcapd, from /proc."""
@@ -334,11 +352,6 @@ def interfaces_env_names():
 def sync_interfaces(db):
     n = 0
     try:
-        manual = {int(r["ifindex"]) for r in db.all(
-            "SELECT ifindex FROM interfaces_meta WHERE manual=1")}
-    except Exception:
-        manual = set()
-    try:
         import pymysql
         c = pymysql.connect(host=os.environ.get("META_MYSQL_HOST", os.environ.get("MYSQL_HOST", "127.0.0.1")),
             user=os.environ.get("META_MYSQL_USER", os.environ.get("MYSQL_USER", "netflow_panel")),
@@ -349,13 +362,11 @@ def sync_interfaces(db):
             rows = cur.fetchall()
         c.close()
         for r in rows:
-            if int(r["ifindex"]) in manual:
-                continue
-            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
                     ON DUPLICATE KEY UPDATE router_name=VALUES(router_name),
                     interface_name=VALUES(interface_name),description=VALUES(description),
                     updated_at=VALUES(updated_at)""" if not db.sqlite else
-                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET router_name=excluded.router_name,
                     interface_name=excluded.interface_name,description=excluded.description,
                     updated_at=excluded.updated_at""",
@@ -366,13 +377,11 @@ def sync_interfaces(db):
         pass
     try:
         for idx, d in interfaces_env_names().items():
-            if idx in manual:
-                continue
-            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
                     ON DUPLICATE KEY UPDATE interface_name=VALUES(interface_name),
                     description=VALUES(description),updated_at=VALUES(updated_at)"""
                  if not db.sqlite else
-                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET
                     interface_name=excluded.interface_name,
                     description=excluded.description,updated_at=excluded.updated_at""",
@@ -381,8 +390,8 @@ def sync_interfaces(db):
     except Exception:
         pass
     for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
-        db.q("INSERT IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)" if not db.sqlite else
-             "INSERT OR IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)",
+        db.q("INSERT IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)" if not db.sqlite else
+             "INSERT OR IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)",
              (int(r["ifindex"]), "Cisco7606", f"if{r['ifindex']}", "", now()))
     if db.sqlite: db.conn.commit()
     return n
@@ -457,8 +466,27 @@ def main():
             WHERE bucket_ts NOT IN (SELECT DISTINCT bucket_ts FROM buckets)""")
     repair_future_buckets(db)
     import_nfsen_ng(db)
+    files = find_files()
+    # One-time repair (2026-12-26): aggregates collected before the
+    # atomic-collect fix may be inflated by partial-file retries.
+    # Rebuild buckets/daily/hourly for the window still on disk from
+    # the raw nfcapd files; older daily history is left untouched.
+    marker = db.one("SELECT filename FROM collected_files WHERE filename='__rebuild_20261226__'")
+    if files and not marker:
+        stamps = [file_bucket_ts(os.path.basename(f)) for f in files]
+        stamps = [t for t in stamps if t]
+        if stamps:
+            lo = min(stamps)
+            lo_day = datetime.fromtimestamp(lo, timezone.utc).strftime("%Y-%m-%d")
+            db.q("DELETE FROM buckets WHERE bucket_ts >= ?", (lo,))
+            db.q("DELETE FROM hourly WHERE hour_ts >= ?", (lo - lo % 3600,))
+            db.q("DELETE FROM daily WHERE day >= ?", (lo_day,))
+            db.q("DELETE FROM collected_files WHERE bucket_ts >= ?", (lo,))
+            db.q("INSERT INTO collected_files VALUES ('__rebuild_20261226__', ?, ?)",
+                 (lo, now()))
+            if db.sqlite: db.conn.commit()
     done = 0
-    for f in find_files():
+    for f in files:
         if collect_file(db, f) == "done": done += 1
     sync_interfaces(db)
     prune(db)
