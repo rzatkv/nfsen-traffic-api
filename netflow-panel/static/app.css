@@ -549,3 +549,26 @@ html[data-theme="dark"] .login-card{background:linear-gradient(180deg,#121c2e,#0
 .nav-sub-add{color:#ff9a3d;font-weight:600}
 body.sidebar-collapsed .nav-sub,body.sidebar-collapsed .nav-expand{display:none}
 .dash-card h3{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+
+/* Layout containment (Reza 2026-12-26: Flows table clipped under Saved filters).
+   Grid/flex children must never force their column wider than its track:
+   stat cards shrink/wrap, wide tables scroll inside their own bounded wrap. */
+.two-col-main,.two-col-side{min-width:0;max-width:100%}
+.two-col-main>*,.two-col-side>*{min-width:0;max-width:100%}
+.stat-cards{grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr))}
+.stat-cards>*{min-width:0}
+.table-wrap{max-width:100%;overflow-x:auto}
+table.data{min-width:640px}
+.matrix-wrap table.data,.mini-table-wrap table.mini{min-width:0}
+.toolbar>*{min-width:0}
+.health-grid{grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))}
+.grid-cards{grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr))}
+.rank-row>*{min-width:0}
+@media (max-width:1600px){
+  .two-col{grid-template-columns:1fr}
+  .two-col-side{order:2}
+}
+@media (max-width:640px){
+  table.data th,table.data td{padding:10px 12px}
+  .kpi .kpi-value{font-size:26px}
+}
