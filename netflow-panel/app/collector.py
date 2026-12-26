@@ -96,7 +96,7 @@ def collect_file(db, path, runner=None):
         db.q("START TRANSACTION")
     try:
         _collect_agg(db, ts, day, agg)
-        db.q("INSERT INTO collected_files VALUES (?,?,?)", (name, ts, now()))
+        db.q("INSERT INTO collected_files(filename,bucket_ts,collected_at) VALUES (?,?,?)", (name, ts, now()))
         if db.sqlite: db.conn.commit()
         else: db.q("COMMIT")
     except Exception:
@@ -110,23 +110,23 @@ def collect_file(db, path, runner=None):
 
 def _collect_agg(db, ts, day, agg):
     for ifindex, d in agg.items():
-        db.q("""INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+        db.q("""INSERT INTO buckets(bucket_ts,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE in_bytes=in_bytes+VALUES(in_bytes),
                 out_bytes=out_bytes+VALUES(out_bytes),in_packets=in_packets+VALUES(in_packets),
                 out_packets=out_packets+VALUES(out_packets),flows=flows+VALUES(flows)"""
              if not db.sqlite else
-             """INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+             """INSERT INTO buckets(bucket_ts,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(bucket_ts,ifindex) DO UPDATE SET
                 in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,
                 in_packets=in_packets+excluded.in_packets,out_packets=out_packets+excluded.out_packets,
                 flows=flows+excluded.flows""",
              (ts, ifindex, d["in_bytes"], d["out_bytes"], d["in_packets"], d["out_packets"], d["flows"]))
-        db.q("""INSERT INTO daily VALUES (?,?,?,?,?,?,?)
+        db.q("""INSERT INTO daily(day,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE in_bytes=in_bytes+VALUES(in_bytes),
                 out_bytes=out_bytes+VALUES(out_bytes),in_packets=in_packets+VALUES(in_packets),
                 out_packets=out_packets+VALUES(out_packets),flows=flows+VALUES(flows)"""
              if not db.sqlite else
-             """INSERT INTO daily VALUES (?,?,?,?,?,?,?)
+             """INSERT INTO daily(day,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(day,ifindex) DO UPDATE SET
                 in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,
                 in_packets=in_packets+excluded.in_packets,out_packets=out_packets+excluded.out_packets,
@@ -237,7 +237,7 @@ def rollup(db):
         SUM(flows) flows FROM buckets WHERE bucket_ts < ?
         GROUP BY hour_ts, ifindex""", (cutoff_hour,))
     for r in rows:
-        db.q("REPLACE INTO hourly VALUES (?,?,?,?,?,?,?)",
+        db.q("REPLACE INTO hourly(hour_ts,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)",
              (int(r["hour_ts"]), r["ifindex"], r["in_bytes"], r["out_bytes"],
               r["in_packets"], r["out_packets"], r["flows"]))
     today = datetime.fromtimestamp(now(), timezone.utc).strftime("%Y-%m-%d")
@@ -260,13 +260,13 @@ def rollup(db):
                           (day, r["ifindex"]))
             if prev and (prev["in_bytes"] + prev["out_bytes"]) > (r["in_bytes"] + r["out_bytes"]):
                 continue  # buckets partially pruned; verified total wins
-            db.q("REPLACE INTO daily VALUES (?,?,?,?,?,?,?)",
+            db.q("REPLACE INTO daily(day,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)",
                  (day, r["ifindex"], r["in_bytes"], r["out_bytes"], 0, 0, 0)) \
                 if daily is None else None
             if daily is not None:
                 db.q("UPDATE daily SET in_bytes=?,out_bytes=? WHERE day=? AND ifindex=?",
                      (r["in_bytes"], r["out_bytes"], day, r["ifindex"]))
-        db.q("REPLACE INTO rollup_verified VALUES (?,?,?,?,?)",
+        db.q("REPLACE INTO rollup_verified(day,ifindex,in_bytes,out_bytes,verified_at) VALUES (?,?,?,?,?)",
              (day, r["ifindex"], r["in_bytes"], r["out_bytes"], now()))
         verified += 1
     if db.sqlite: db.conn.commit()
@@ -362,14 +362,16 @@ def sync_interfaces(db):
             rows = cur.fetchall()
         c.close()
         for r in rows:
-            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
-                    ON DUPLICATE KEY UPDATE router_name=VALUES(router_name),
-                    interface_name=VALUES(interface_name),description=VALUES(description),
-                    updated_at=VALUES(updated_at)""" if not db.sqlite else
-                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE
+                    router_name=IF(manual=1,router_name,VALUES(router_name)),
+                    interface_name=IF(manual=1,interface_name,VALUES(interface_name)),
+                    description=IF(manual=1,description,VALUES(description)),
+                    updated_at=IF(manual=1,updated_at,VALUES(updated_at))""" if not db.sqlite else
+                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET router_name=excluded.router_name,
                     interface_name=excluded.interface_name,description=excluded.description,
-                    updated_at=excluded.updated_at""",
+                    updated_at=excluded.updated_at WHERE interfaces_meta.manual=0""",
                  (int(r["ifindex"]), r["router_name"] or "Cisco7606", r["ifname"],
                   r["description"] or "", now()))
             n += 1
@@ -377,21 +379,24 @@ def sync_interfaces(db):
         pass
     try:
         for idx, d in interfaces_env_names().items():
-            db.q("""INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
-                    ON DUPLICATE KEY UPDATE interface_name=VALUES(interface_name),
-                    description=VALUES(description),updated_at=VALUES(updated_at)"""
+            db.q("""INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE
+                    interface_name=IF(manual=1,interface_name,VALUES(interface_name)),
+                    description=IF(manual=1,description,VALUES(description)),
+                    updated_at=IF(manual=1,updated_at,VALUES(updated_at))"""
                  if not db.sqlite else
-                 """INSERT INTO interfaces_meta VALUES (?,?,?,?,?)
+                 """INSERT INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)
                     ON CONFLICT(ifindex) DO UPDATE SET
                     interface_name=excluded.interface_name,
-                    description=excluded.description,updated_at=excluded.updated_at""",
+                    description=excluded.description,updated_at=excluded.updated_at
+                    WHERE interfaces_meta.manual=0""",
                  (idx, d["router_name"], d["interface_name"], d["description"], now()))
             n += 1
     except Exception:
         pass
     for r in db.all("SELECT DISTINCT ifindex FROM buckets UNION SELECT DISTINCT ifindex FROM daily"):
-        db.q("INSERT IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)" if not db.sqlite else
-             "INSERT OR IGNORE INTO interfaces_meta VALUES (?,?,?,?,?)",
+        db.q("INSERT IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)" if not db.sqlite else
+             "INSERT OR IGNORE INTO interfaces_meta(ifindex,router_name,interface_name,description,updated_at) VALUES (?,?,?,?,?)",
              (int(r["ifindex"]), "Cisco7606", f"if{r['ifindex']}", "", now()))
     if db.sqlite: db.conn.commit()
     return n
@@ -402,12 +407,12 @@ def repair_future_buckets(db):
     rows = db.all("SELECT * FROM buckets WHERE bucket_ts > ?", (now()+600,))
     for r in rows:
         db.q("DELETE FROM buckets WHERE bucket_ts=? AND ifindex=?", (r["bucket_ts"], r["ifindex"]))
-        db.q("""INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+        db.q("""INSERT INTO buckets(bucket_ts,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE in_bytes=in_bytes+VALUES(in_bytes),
                 out_bytes=out_bytes+VALUES(out_bytes),in_packets=in_packets+VALUES(in_packets),
                 out_packets=out_packets+VALUES(out_packets),flows=flows+VALUES(flows)"""
              if not db.sqlite else
-             """INSERT INTO buckets VALUES (?,?,?,?,?,?,?)
+             """INSERT INTO buckets(bucket_ts,ifindex,in_bytes,out_bytes,in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(bucket_ts,ifindex) DO UPDATE SET
                 in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,
                 in_packets=in_packets+excluded.in_packets,out_packets=out_packets+excluded.out_packets,
@@ -482,7 +487,7 @@ def main():
             db.q("DELETE FROM hourly WHERE hour_ts >= ?", (lo - lo % 3600,))
             db.q("DELETE FROM daily WHERE day >= ?", (lo_day,))
             db.q("DELETE FROM collected_files WHERE bucket_ts >= ?", (lo,))
-            db.q("INSERT INTO collected_files VALUES ('__rebuild_20261226__', ?, ?)",
+            db.q("INSERT INTO collected_files(filename,bucket_ts,collected_at) VALUES ('__rebuild_20261226__', ?, ?)",
                  (lo, now()))
             if db.sqlite: db.conn.commit()
     done = 0

@@ -247,7 +247,7 @@ class H(BaseHTTPRequestHandler):
             if not u or not check_password(b.get("password", ""), u["password_hash"]):
                 return self.send_json({"error": "invalid credentials"}, 401)
             tok = secrets.token_urlsafe(32)
-            db.q("INSERT INTO sessions VALUES (?,?,?)", (sha256(tok), u["id"], now() + 7 * 86400))
+            db.q("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)", (sha256(tok), u["id"], now() + 7 * 86400))
             if db.sqlite: db.conn.commit()
             return self.send_json({"username": u["username"], "role": u["role"]},
                 cookie=f"nf_session={tok}; HttpOnly; Path=/; SameSite=Lax; Max-Age={7*86400}")

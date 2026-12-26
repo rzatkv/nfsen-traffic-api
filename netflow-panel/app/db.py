@@ -122,23 +122,32 @@ class DB:
     def all(self, sql, args=()):
         with self._lock:
             return [dict(r) for r in self.q(sql, args).fetchall()]
+    def _ensure_column(self, table, column, definition):
+        """Additive migration for pre-existing tables: CREATE TABLE IF
+        NOT EXISTS never adds columns to an old database, so check the
+        live schema first and ALTER only when the column is missing.
+        Real failures raise instead of being swallowed."""
+        if self.sqlite:
+            cols = [r["name"] for r in self.all(f"PRAGMA table_info({table})")]
+        else:
+            cols = [r["COLUMN_NAME"] for r in self.all(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,))]
+        if column not in cols:
+            self.q(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            if self.sqlite: self.conn.commit()
     def init(self):
         for s in SCHEMA:
             self.q(_sqlite_schema(s) if self.sqlite else s)
         # Migration: manually edited interface metadata (manual=1) must
-        # never be overwritten by the collector sync.
-        try:
-            self.q("ALTER TABLE interfaces_meta ADD COLUMN manual "
-                   + ("INTEGER" if self.sqlite else "TINYINT")
-                   + " NOT NULL DEFAULT 0")
-            if self.sqlite: self.conn.commit()
-        except Exception:
-            pass
-        try:
-            self.q("ALTER TABLE dashboards ADD COLUMN device VARCHAR(128) NOT NULL DEFAULT ''")
-            if self.sqlite: self.conn.commit()
-        except Exception:
-            pass
+        # never be overwritten by the collector sync. Old databases
+        # have the 5-column interfaces_meta; explicit-column INSERTs
+        # in the collector work before and after this ALTER.
+        self._ensure_column("interfaces_meta", "manual",
+                            ("INTEGER" if self.sqlite else "TINYINT")
+                            + " NOT NULL DEFAULT 0")
+        self._ensure_column("dashboards", "device",
+                            "VARCHAR(128) NOT NULL DEFAULT ''")
         # Seed the installed exporter as the first device so the panel
         # is configurable graphically right after install.
         try:

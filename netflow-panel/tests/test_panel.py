@@ -197,7 +197,7 @@ class T6(unittest.TestCase):
             rendered = captured["sql"] % captured["args"]
             self.assertIn(f"'{fmt}'", rendered)
 
-class T6(unittest.TestCase):
+class T6Direction(unittest.TestCase):
     def test_interface_in_out_observium_semantics(self):
         # Uplink 60: 2000 enters device via 60 (In), 13000 leaves via
         # 60 (Out). Panel must show In=2000, Out=13000 for if60 --
@@ -230,3 +230,67 @@ class T6(unittest.TestCase):
         row = db.one("SELECT SUM(in_bytes+out_bytes) t FROM daily WHERE day='2026-12-27'")
         # CSV total flow bytes 1500, counted in+out = 3000 exactly once.
         self.assertEqual(row["t"], 3000)
+
+class T7OldDbUpgrade(unittest.TestCase):
+    def test_old_interfaces_meta_upgrade_and_sync(self):
+        # Regression 2026-12-26: live DB gained interfaces_meta.manual
+        # (6 columns) while collector INSERTs were positional with 5
+        # values -> MySQL 1136 "Column count doesn't match value count"
+        # and the collector died. Simulate the pre-manual database,
+        # upgrade via DB.init(), then run collector sync: explicit
+        # column lists must work and manual edits must survive sync.
+        import sqlite3
+        import app.db as dbmod
+        from app.collector import sync_interfaces
+        path = tempfile.mktemp(suffix="-old.db")
+        c = sqlite3.connect(path)
+        c.execute("""CREATE TABLE interfaces_meta(
+            ifindex INT PRIMARY KEY, router_name VARCHAR(128) NOT NULL,
+            interface_name VARCHAR(255) NOT NULL,
+            description VARCHAR(512) NOT NULL DEFAULT '',
+            updated_at BIGINT NOT NULL)""")
+        c.execute("INSERT INTO interfaces_meta VALUES (60,'Cisco7606','Port-channel2.1351','RESPINA-IXP',1)")
+        c.execute("""CREATE TABLE dashboards(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INT NOT NULL,
+            name VARCHAR(128) NOT NULL, panels TEXT NOT NULL,
+            updated_at BIGINT NOT NULL)""")
+        c.commit(); c.close()
+        old_url = dbmod.DB_URL
+        dbmod.DB_URL = "sqlite:" + path
+        try:
+            db = DB(); db.init()  # migration adds manual + device
+            cols = [r["name"] for r in db.all("PRAGMA table_info(interfaces_meta)")]
+            self.assertIn("manual", cols)
+            dcols = [r["name"] for r in db.all("PRAGMA table_info(dashboards)")]
+            self.assertIn("device", dcols)
+            # Bucket for a new ifindex -> sync inserts its meta row
+            # (this exact INSERT crashed with 1136 on the live server).
+            db.q("""INSERT INTO buckets(bucket_ts,ifindex,in_bytes,out_bytes,
+                    in_packets,out_packets,flows) VALUES (?,?,?,?,?,?,?)""",
+                 (4102444800, 84, 1000, 2000, 1, 2, 1))
+            db.conn.commit()
+            sync_interfaces(db)
+            row = db.one("SELECT * FROM interfaces_meta WHERE ifindex=84")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["interface_name"], "if84")
+            self.assertEqual(row["manual"], 0)
+            # Manual edit survives a later sync (env names point at 60).
+            db.q("UPDATE interfaces_meta SET interface_name='MyUplink',manual=1 WHERE ifindex=60")
+            db.conn.commit()
+            env = "/tmp/nfsen-interfaces-test.env"
+            open(env, "w").write(
+                'NFSEN_INTERFACES="Cisco7606:60:Port-channel2.1351:RESPINA-IXP"\n')
+            old_env = os.environ.get("INTERFACES_ENV")
+            os.environ["INTERFACES_ENV"] = env
+            try:
+                sync_interfaces(db)
+            finally:
+                if old_env is None: os.environ.pop("INTERFACES_ENV", None)
+                else: os.environ["INTERFACES_ENV"] = old_env
+            row = db.one("SELECT * FROM interfaces_meta WHERE ifindex=60")
+            self.assertEqual(row["interface_name"], "MyUplink")
+            db.conn.close()
+        finally:
+            dbmod.DB_URL = old_url
+            try: os.remove(path)
+            except OSError: pass
