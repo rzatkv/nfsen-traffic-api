@@ -1,6 +1,6 @@
 # NetFlow Panel - nginx reverse proxy
-# Managed by install.sh (NetFlow Panel). Placeholders __DOMAIN__ and
-# __PORT__ are substituted at install time; __TLS_BLOCK__ is replaced
+# Managed by install.sh (NetFlow Panel). Domain/port placeholders
+# are substituted at install time; the TLS placeholder line is replaced
 # with an HTTPS server block when the previous vhost had a certificate,
 # and with nothing otherwise.
 # Rollback: the previous vhost is backed up under

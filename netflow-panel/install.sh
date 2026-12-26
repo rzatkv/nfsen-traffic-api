@@ -929,8 +929,8 @@ EOF_EMBEDDED
         nginx-netflow.icdp.ir.conf.template)
             cat >"$dest" <<'EOF_EMBEDDED'
 # NetFlow Panel - nginx reverse proxy
-# Managed by install.sh (NetFlow Panel). Placeholders __DOMAIN__ and
-# __PORT__ are substituted at install time; __TLS_BLOCK__ is replaced
+# Managed by install.sh (NetFlow Panel). Domain/port placeholders
+# are substituted at install time; the TLS placeholder line is replaced
 # with an HTTPS server block when the previous vhost had a certificate,
 # and with nothing otherwise.
 # Rollback: the previous vhost is backed up under
@@ -1053,7 +1053,7 @@ server {
 """ % (domain, cert, key, port)
 out = (tpl.replace("__DOMAIN__", domain)
           .replace("__PORT__", port)
-          .replace("__TLS_BLOCK__", tls_block))
+          .replace("\n__TLS_BLOCK__\n", "\n" + tls_block + "\n"))
 open(os.environ["OUT"], "w").write(out)
 PYEOF
 then
