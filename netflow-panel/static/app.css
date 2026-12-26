@@ -539,3 +539,13 @@ html[data-theme="dark"] .login-card{background:linear-gradient(180deg,#121c2e,#0
 .device-speed .stat-value{font-size:26px}
 .stat-dir .stat-value{font-size:clamp(19px,1.7vw,26px)}
 @media (max-width:640px){.device-speed{margin-left:0}}
+.nav-group{display:flex;flex-direction:column}
+.nav-expand{margin-left:auto;background:none;border:none;color:#8fa1ba;cursor:pointer;width:28px;height:28px;border-radius:7px;font-size:14px}
+.nav-expand:hover{background:#1b2739;color:#fff}
+.nav-sub{display:flex;flex-direction:column;gap:2px;margin:2px 0 6px 34px}
+.nav-sub-item{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;color:#a9bcd4;font-size:13px}
+.nav-sub-item:hover{background:#16233a;color:#fff;text-decoration:none}
+.nav-sub-item .badge{margin-left:auto;font-size:10.5px;padding:1px 7px}
+.nav-sub-add{color:#ff9a3d;font-weight:600}
+body.sidebar-collapsed .nav-sub,body.sidebar-collapsed .nav-expand{display:none}
+.dash-card h3{display:flex;align-items:center;gap:9px;flex-wrap:wrap}

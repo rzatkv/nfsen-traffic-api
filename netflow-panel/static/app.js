@@ -1419,6 +1419,19 @@ async function loadInterfaces(force) {
   state.interfaces = asList(data, ['interfaces']);
   return state.interfaces;
 }
+function defaultDashboardId() {
+  try { return localStorage.getItem('netflow-default-dashboard'); } catch (_) { return null; }
+}
+function renderDashboardSubnav() {
+  const wrap = $('#dashboard-subnav');
+  if (!wrap) return;
+  const def = defaultDashboardId();
+  wrap.innerHTML = state.dashboards.map((d) =>
+    '<a class="nav-sub-item" href="#/dashboard/' + encodeURIComponent(d.id) + '">' +
+    '<span>' + esc(d.name) + '</span>' +
+    (String(d.id) === String(def) ? '<span class="badge badge-ok">Default</span>' : '') + '</a>').join('') +
+    '<a class="nav-sub-item nav-sub-add" href="#/dashboards">+ Add dashboard</a>';
+}
 async function loadDashboards() {
   const data = await apiGet('/api/dashboards');
   state.dashboards = asList(data, ['dashboards']).map((d) => ({
@@ -1426,6 +1439,7 @@ async function loadDashboards() {
     panels: asList(d.panels || [], []).map(normalizePanel),
     updated_at: d.updated_at || d.created_at || null,
   }));
+  renderDashboardSubnav();
   return state.dashboards;
 }
 function defaultPanels() {
@@ -1454,11 +1468,12 @@ async function viewDashboards(main, seq) {
   if (seq !== state.renderSeq) return;
   const cards = state.dashboards.map((d) =>
     '<article class="card dash-card" data-open="' + esc(d.id) + '" tabindex="0" role="button" aria-label="Open dashboard ' + esc(d.name) + '">' +
-    '<h3>' + esc(d.name) + '</h3>' +
+    '<h3>' + esc(d.name) + (String(d.id)===String(defaultDashboardId()) ? ' <span class="badge badge-ok">Default</span>' : '') + '</h3>' +
     '<p class="dash-meta">' + d.panels.length + ' panel' + (d.panels.length === 1 ? '' : 's') +
     (d.updated_at ? ' · Updated ' + esc(fmtDateTimeFull(d.updated_at)) : '') + '</p>' +
     '<div class="dash-foot"><span class="badge">' + esc(d.panels.map((p) => panelTypeLabel(p.type)).filter((v, i, a) => a.indexOf(v) === i).join(' · ') || 'Empty') + '</span>' +
     '<span class="spacer"></span>' +
+    '<button class="btn btn-secondary btn-sm" data-set-default="' + esc(d.id) + '" type="button">Set default</button>' +
     '<button class="icon-btn" data-rename="' + esc(d.id) + '" type="button" title="Rename" aria-label="Rename dashboard">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
     '<button class="icon-btn" data-delete="' + esc(d.id) + '" type="button" title="Delete" aria-label="Delete dashboard">' +
@@ -1504,6 +1519,10 @@ async function viewDashboards(main, seq) {
       }
     });
   });
+  $$('[data-set-default]', main).forEach((btn) => btn.addEventListener('click', () => {
+    try { localStorage.setItem('netflow-default-dashboard', btn.dataset.setDefault); } catch (_) {}
+    renderDashboardSubnav(); toast('Default dashboard set.', 'ok'); renderRoute();
+  }));
   $$('[data-rename]', main).forEach((btn) => btn.addEventListener('click', async () => {
     const d = state.dashboards.find((x) => String(x.id) === btn.dataset.rename);
     if (!d) return;
@@ -3442,7 +3461,11 @@ function showApp(user) {
   refreshHealth(); startAutoRefresh();
   clearInterval(state.healthTimer);
   state.healthTimer = setInterval(() => { if (!document.hidden && state.user) refreshHealth(); }, 60000);
-  if (!location.hash) location.hash = '#/dashboards';
+  if (!location.hash) {
+    const def = defaultDashboardId();
+    location.hash = def ? '#/dashboard/' + encodeURIComponent(def) : '#/dashboards';
+  }
+  loadDashboards().catch(() => {});
   renderRoute();
 }
 function toggleTheme() {
@@ -3455,6 +3478,15 @@ function toggleTheme() {
 }
 
 function wireShell() {
+  const expandBtn = $('#dashboards-expand');
+  if (expandBtn) expandBtn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const sub = $('#dashboard-subnav');
+    const open = sub.hidden;
+    sub.hidden = !open;
+    expandBtn.setAttribute('aria-expanded', String(open));
+    expandBtn.textContent = open ? '▾' : '▸';
+  });
   $('#theme-toggle').addEventListener('click', toggleTheme);
   $('#login-theme').addEventListener('click', toggleTheme);
   $('#global-refresh').addEventListener('click', () => { refreshHealth(); renderRoute(true); });
