@@ -49,10 +49,10 @@ const state = {
   exploreMetric: 'bytes',   // bytes | packets | flows
   dailyFrom: '',
   dailyTo: '',
-  topStat: 'srcip', topLimit: 50, topResult: null, topSort: { key: 'bytes', dir: -1 },
-  flowsFilter: '', flowsLimit: 100, flowsResult: null, flowsSort: { key: 'bytes', dir: -1 },
+  topStat: 'srcip', topLimit: 25, topResult: null, topSort: { key: 'bytes', dir: -1 },
+  flowsFilter: '', flowsLimit: 50, flowsResult: null, flowsSort: { key: 'bytes', dir: -1 },
   savedFilters: [],
-  convLimit: 50, convView: 'flow', convResult: null,
+  convLimit: 25, convView: 'flow', convResult: null,
   demoActive: false,
   chartSeq: 0,
   charts: new Map(),        // canvas id -> chart instance
@@ -270,11 +270,11 @@ function confirmModal(title, message, confirmLabel) {
 const demo = (() => {
   let seq = 100;
   const interfaces = [
-    { name: 'eth0', description: 'WAN uplink', status: 'up', speed_bps: 1e9, mac: '52:54:00:12:34:56', ip: '203.0.113.10', in_bytes: 8.42e11, out_bytes: 3.17e11, last_seen: new Date().toISOString() },
-    { name: 'eth1', description: 'LAN trunk', status: 'up', speed_bps: 10e9, mac: '52:54:00:12:34:57', ip: '10.0.0.1', in_bytes: 2.96e12, out_bytes: 3.41e12, last_seen: new Date().toISOString() },
-    { name: 'bond0', description: 'Storage bond', status: 'up', speed_bps: 20e9, mac: '52:54:00:12:34:58', ip: '172.16.0.5', in_bytes: 5.1e11, out_bytes: 4.8e11, last_seen: new Date().toISOString() },
-    { name: 'wg0', description: 'WireGuard tunnel', status: 'up', speed_bps: 1e9, mac: '', ip: '10.8.0.1', in_bytes: 6.3e10, out_bytes: 5.9e10, last_seen: new Date().toISOString() },
-    { name: 'eth2', description: 'Spare / backup', status: 'down', speed_bps: 1e9, mac: '52:54:00:12:34:59', ip: '', in_bytes: 1.2e9, out_bytes: 8.4e8, last_seen: new Date(Date.now() - 86400e3).toISOString() },
+    { name: 'eth0', ifindex: 58, router_name: 'Cisco7606', in_bps: 337000000.0, out_bps: 69000000.0, description: 'WAN uplink', status: 'up', speed_bps: 1e9, mac: '52:54:00:12:34:56', ip: '203.0.113.10', in_bytes: 8.42e11, out_bytes: 3.17e11, last_seen: new Date().toISOString() },
+    { name: 'eth1', ifindex: 60, router_name: 'Cisco7606', in_bps: 4410000000.0, out_bps: 2380000000.0, description: 'LAN trunk', status: 'up', speed_bps: 10e9, mac: '52:54:00:12:34:57', ip: '10.0.0.1', in_bytes: 2.96e12, out_bytes: 3.41e12, last_seen: new Date().toISOString() },
+    { name: 'bond0', ifindex: 40, router_name: 'Cisco7606', in_bps: 1200000000.0, out_bps: 900000000.0, description: 'Storage bond', status: 'up', speed_bps: 20e9, mac: '52:54:00:12:34:58', ip: '172.16.0.5', in_bytes: 5.1e11, out_bytes: 4.8e11, last_seen: new Date().toISOString() },
+    { name: 'wg0', ifindex: 25, router_name: 'Cisco7606', in_bps: 80000000.0, out_bps: 60000000.0, description: 'WireGuard tunnel', status: 'up', speed_bps: 1e9, mac: '', ip: '10.8.0.1', in_bytes: 6.3e10, out_bytes: 5.9e10, last_seen: new Date().toISOString() },
+    { name: 'eth2', ifindex: 16, router_name: 'Cisco7606', in_bps: 0, out_bps: 0, description: 'Spare / backup', status: 'down', speed_bps: 1e9, mac: '52:54:00:12:34:59', ip: '', in_bytes: 1.2e9, out_bytes: 8.4e8, last_seen: new Date(Date.now() - 86400e3).toISOString() },
   ];
   const profile = { eth0: [0.42, 0.18], eth1: [0.55, 0.62], bond0: [0.3, 0.28], wg0: [0.12, 0.1], eth2: [0, 0] };
   // deterministic pseudo-random in [0,1) from an integer seed
@@ -1578,19 +1578,40 @@ async function viewDashboard(main, seq, id, keepData) {
   const d = state.dashboard;
   setPage(d.name, rangeLabel() + ' · Drag panel headers to move, drag the corner to resize');
 
-  const extra =
+  try { await loadDashboards(); } catch (_) {}
+  const picker = '<label>Dashboard <select id="dashboard-picker" aria-label="Choose dashboard">' +
+    state.dashboards.map((x) => '<option value="' + esc(x.id) + '"' +
+      (String(x.id) === String(d.id) ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') +
+    '</select></label>';
+  const extra = picker +
     '<a class="btn btn-secondary btn-sm" href="#/dashboards">← All dashboards</a>' +
     '<button class="btn btn-secondary btn-sm" id="add-panel" type="button">+ Add panel</button>' +
     '<button class="btn btn-secondary btn-sm" id="rename-dashboard" type="button">Rename</button>' +
     '<span class="muted" id="save-state" aria-live="polite"></span>';
 
-  main.innerHTML = rangeToolbarHtml(extra) +
+  try { await loadInterfaces(true); } catch (_) {}
+  if (seq !== state.renderSeq) return;
+  const totIn = state.interfaces.reduce((s, i) => s + num(i.in_bps), 0);
+  const totOut = state.interfaces.reduce((s, i) => s + num(i.out_bps), 0);
+  const deviceStrip =
+    '<section class="card card-pad device-card"><div class="device-head">' +
+    '<div><h3>Total device speed</h3><p class="muted">Sum of all ' + state.interfaces.length +
+    ' interfaces · latest 3-minute bucket</p></div>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download</div>' +
+    '<div class="stat-value">' + esc(fmtBps(totIn)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Upload</div>' +
+    '<div class="stat-value">' + esc(fmtBps(totOut)) + '</div></div></div></div></section>';
+  main.innerHTML = rangeToolbarHtml(extra) + deviceStrip +
     (d.panels.length
       ? '<div class="dash-grid" id="dash-grid"></div>'
       : '<div class="card empty"><h3>This dashboard is empty</h3><p>Add a panel to start visualising traffic.</p>' +
         '<button class="btn btn-primary" id="add-panel-empty" type="button">+ Add panel</button></div>');
 
   wireRangeToolbar(() => renderRoute(true));
+  const pickerEl = $('#dashboard-picker');
+  if (pickerEl) pickerEl.addEventListener('change', () => {
+    location.hash = '#/dashboard/' + encodeURIComponent(pickerEl.value);
+  });
   const addBtn = $('#add-panel'); if (addBtn) addBtn.addEventListener('click', () => addPanel());
   const addEmpty = $('#add-panel-empty'); if (addEmpty) addEmpty.addEventListener('click', () => addPanel());
   const renameBtn = $('#rename-dashboard');
@@ -1923,23 +1944,34 @@ async function viewInterfaces(main, seq) {
     return;
   }
   const up = list.filter((i) => String(i.status || 'up').toLowerCase() === 'up').length;
+  const totInBps = list.reduce((s, i) => s + num(i.in_bps), 0);
+  const totOutBps = list.reduce((s, i) => s + num(i.out_bps), 0);
+  const router = (list[0] && list[0].router_name) || 'Cisco7606';
   main.innerHTML =
+    '<section class="card card-pad device-card"><div class="device-head">' +
+    '<div><h3>' + esc(router) + '</h3><p class="muted">Flow exporter · ' + list.length +
+    ' interfaces · ' + up + ' up · ' + (list.length - up) + ' down</p></div>' +
+    '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Total download</div>' +
+    '<div class="stat-value">' + esc(fmtBps(totInBps)) + '</div></div>' +
+    '<div class="stat-dir stat-up"><div class="stat-dir-label">Total upload</div>' +
+    '<div class="stat-value">' + esc(fmtBps(totOutBps)) + '</div></div></div></div></section>' +
     '<div class="stat-cards">' +
     kpi('Interfaces', String(list.length), up + ' up · ' + (list.length - up) + ' down') +
     kpi('Total received', fmtBytes(list.reduce((s, i) => s + num(i.in_bytes), 0)), 'all interfaces, all time') +
     kpi('Total sent', fmtBytes(list.reduce((s, i) => s + num(i.out_bytes), 0)), 'all interfaces, all time') +
     '</div>' +
-    '<div class="table-wrap"><table class="data"><thead><tr><th>Interface</th><th>Status</th><th>Speed</th>' +
+    '<div class="table-wrap"><table class="data"><thead><tr><th>Interface name</th><th>ifIndex</th>' +
+    '<th>Description</th><th>Status</th><th class="num">Download speed</th><th class="num">Upload speed</th>' +
     '<th class="num">Received</th><th class="num">Sent</th><th>Last seen</th><th></th></tr></thead><tbody>' +
     list.map((i) => {
       const name = ifaceName(i);
       const status = String(i.status || 'up').toLowerCase();
-      const speed = ifaceSpeedBps(i);
-      return '<tr><td><span class="cell-main">' + esc(name) + '</span>' +
-        (i.description ? '<span class="cell-sub">' + esc(i.description) + '</span>' : '') +
-        (i.ip ? '<span class="cell-sub mono">' + esc(i.ip) + '</span>' : '') + '</td>' +
+      return '<tr><td><span class="cell-main">' + esc(name) + '</span></td>' +
+        '<td class="mono">' + esc(i.ifindex != null ? i.ifindex : '—') + '</td>' +
+        '<td>' + esc(i.description || '—') + '</td>' +
         '<td><span class="badge ' + (status === 'up' ? 'badge-ok' : 'badge-err') + '">' + esc(status) + '</span></td>' +
-        '<td>' + (speed ? esc(fmtBps(speed)) : '—') + '</td>' +
+        '<td class="num"><strong>' + esc(fmtBps(num(i.in_bps))) + '</strong></td>' +
+        '<td class="num"><strong>' + esc(fmtBps(num(i.out_bps))) + '</strong></td>' +
         '<td class="num">' + esc(fmtBytes(i.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtBytes(i.out_bytes)) + '</td>' +
         '<td>' + esc(i.last_seen ? fmtDateTimeFull(i.last_seen) : '—') + '</td>' +
@@ -2381,13 +2413,6 @@ function topKeyLabel(stat, key) {
 }
 /* Shown before any nfdump-backed query runs: these scans read capture files
    on the server, so they never auto-run on page load. */
-function costNoteHtml(what) {
-  return '<div class="cost-note" role="note"><strong>Cost note — read before running.</strong> ' +
-    esc(what) + ' runs an nfdump scan over the most recent capture files on the server ' +
-    '(up to about 20 files). It can take a while and loads the collector host, so nothing ' +
-    'runs automatically: choose the options, then press <strong>Run query</strong>. ' +
-    'A filter and a smaller limit make the scan cheaper.</div>';
-}
 function notRunHtml(title, text) {
   return '<div class="card empty"><h3>' + esc(title) + '</h3><p>' + esc(text) + '</p></div>';
 }
@@ -2458,17 +2483,16 @@ async function viewTop(main, seq) {
   main.innerHTML =
     '<div class="toolbar"><label>Statistic <select id="top-stat" aria-label="Statistic">' + statOptions + '</select></label>' +
     '<label>Limit <select id="top-limit" aria-label="Row limit">' + limitOptionsHtml(state.topLimit, [10, 25, 50, 100, 250, 500]) + '</select></label>' +
-    '<button class="btn btn-primary btn-sm" id="top-run" type="button">Run query</button>' +
+    '<button class="btn btn-primary btn-sm" id="top-run" type="button">Refresh</button>' +
     '<span class="spacer"></span><span id="top-lastrun">' + lastRunHtml(state.topResult) + '</span>' +
     (state.topResult ? '<button class="btn btn-secondary btn-sm" id="top-csv" type="button">Export CSV</button>' : '') +
-    '</div>' + costNoteHtml('Top Talkers') + '<div id="top-body"></div>';
+    '</div><div id="top-body"></div>';
 
   const body = $('#top-body');
   function renderResult() {
     const result = state.topResult;
     if (!result) {
-      body.innerHTML = notRunHtml('No query run yet',
-        'Pick a statistic and limit, then press Run query. Results stay here when you come back, without re-running the scan.');
+      body.innerHTML = loadingHtml('Loading top talkers…');
       return;
     }
     const rows = sortedRows(result.rows, state.topSort);
@@ -2522,7 +2546,7 @@ async function viewTop(main, seq) {
           srcas: 'src as ' + key, dstas: 'dst as ' + key,
         }[result.stat] || '';
         state.flowsFilter = expr;
-        toast('Filter set in Flows — review the cost note, then Run query.', 'ok');
+        toast('Filter set in Flows.', 'ok');
         location.hash = '#/flows';
       };
       tr.addEventListener('click', open);
@@ -2531,23 +2555,24 @@ async function viewTop(main, seq) {
   }
   renderResult();
 
-  $('#top-stat').addEventListener('change', (e) => { state.topStat = e.target.value; });
-  $('#top-limit').addEventListener('change', (e) => { state.topLimit = Number(e.target.value) || 50; });
+  $('#top-stat').addEventListener('change', (e) => { state.topStat = e.target.value; runTop(); });
+  $('#top-limit').addEventListener('change', (e) => { state.topLimit = Number(e.target.value) || 25; runTop(); });
   const csvBtn = $('#top-csv');
   if (csvBtn) csvBtn.addEventListener('click', () => {
     const r = state.topResult;
     if (r) downloadCsv('netflow-top-' + r.stat + '.csv', ['key', 'bytes', 'packets', 'flows'],
       r.rows.map((x) => [x.key, x.bytes, x.packets, x.flows]));
   });
-  $('#top-run').addEventListener('click', async () => {
+  let topRunning = false;
+  async function runTop() {
+    if (topRunning) return; topRunning = true;
     const btn = $('#top-run');
-    btn.disabled = true;
-    btn.textContent = 'Running…';
-    body.innerHTML = loadingHtml('Scanning capture files (nfdump)…');
+    if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
+    if (!state.topResult) body.innerHTML = loadingHtml('Loading top talkers…');
     try {
       const qs = new URLSearchParams({ stat: state.topStat, limit: String(state.topLimit) });
       const data = await apiGet('/api/top?' + qs.toString());
-      if (seq !== state.renderSeq || !body.isConnected) return;
+      if (seq !== state.renderSeq || !body.isConnected) { topRunning = false; return; }
       state.topResult = {
         stat: state.topStat,
         rows: asList(data, ['rows']).map((r) => ({
@@ -2562,11 +2587,14 @@ async function viewTop(main, seq) {
     } catch (err) {
       if (seq === state.renderSeq && body.isConnected) {
         body.innerHTML = errorHtml(err, null);
-        btn.disabled = false;
-        btn.textContent = 'Run query';
+        if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
       }
-    }
-  });
+    } finally { topRunning = false; }
+  }
+  $('#top-run').addEventListener('click', runTop);
+  const fresh = state.topResult && state.topResult.stat === state.topStat &&
+    (Date.now() - state.topResult.ranAt) < 5 * 60 * 1000;
+  if (!fresh) runTop();
 }
 
 /* ============================== flows + saved filters ============================== */
@@ -2597,7 +2625,7 @@ async function viewFlows(main, seq) {
     'placeholder="e.g. proto tcp and dst port 443" value="' + esc(state.flowsFilter) + '"></label>' +
     '<label>Limit <select id="flows-limit" aria-label="Row limit">' +
     limitOptionsHtml(state.flowsLimit, [25, 50, 100, 250, 500, 1000]) + '</select></label>' +
-    '<button class="btn btn-primary btn-sm" id="flows-run" type="button">Run query</button>' +
+    '<button class="btn btn-primary btn-sm" id="flows-run" type="button">Refresh</button>' +
     '<button class="btn btn-secondary btn-sm" id="flows-save" type="button">Save filter</button>' +
     '<span class="spacer"></span><span id="flows-lastrun">' + lastRunHtml(state.flowsResult) + '</span>' +
     (state.flowsResult ? '<button class="btn btn-secondary btn-sm" id="flows-csv" type="button">Export CSV</button>' : '') +
@@ -2606,7 +2634,6 @@ async function viewFlows(main, seq) {
     FILTER_CHIPS.map((c) => '<button type="button" class="chip-btn mono" data-chip="' + esc(c) + '">' + esc(c) + '</button>').join('') +
     '<button type="button" class="chip-btn" id="flows-clear">Clear</button></div>' +
     '<p class="form-error" id="flows-filter-error" role="alert" hidden></p>' +
-    costNoteHtml('Flows') +
     '<div class="two-col"><div id="flows-body" class="two-col-main"></div>' +
     '<aside class="card card-pad two-col-side" aria-label="Saved filters">' +
     '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><h3 style="flex:1">Saved filters</h3>' +
@@ -2641,8 +2668,7 @@ async function viewFlows(main, seq) {
   function renderResult() {
     const result = state.flowsResult;
     if (!result) {
-      body.innerHTML = notRunHtml('No query run yet',
-        'Write a filter (or apply a saved one), then press Run query. An empty filter returns the heaviest recent flows.');
+      body.innerHTML = loadingHtml('Loading flows…');
       return;
     }
     const rows = sortedRows(result.rows, state.flowsSort);
@@ -2689,7 +2715,9 @@ async function viewFlows(main, seq) {
       r.rows.map((x) => [x.ts, x.src, x.dst, x.srcport, x.dstport, x.proto, x.bytes, x.packets]));
   });
 
-  $('#flows-run').addEventListener('click', async () => {
+  let flowsRunning=false;
+  async function runFlows() {
+    if(flowsRunning) return; flowsRunning=true;
     const expr = filterInput.value.trim();
     const syntaxErr = filterSyntaxError(expr);
     if (syntaxErr) {
@@ -2697,17 +2725,16 @@ async function viewFlows(main, seq) {
       errEl.textContent = syntaxErr;
       errEl.hidden = false;
       filterInput.focus();
-      return;
+      flowsRunning=false; return;
     }
     state.flowsFilter = expr;
     const btn = $('#flows-run');
-    btn.disabled = true;
-    btn.textContent = 'Running…';
-    body.innerHTML = loadingHtml('Scanning capture files (nfdump)…');
+    if(btn){btn.disabled=true;btn.textContent='Refreshing…';}
+    if(!state.flowsResult) body.innerHTML = loadingHtml('Loading flows…');
     try {
       const qs = new URLSearchParams({ filter: expr, limit: String(state.flowsLimit) });
       const data = await apiGet('/api/flows?' + qs.toString());
-      if (seq !== state.renderSeq || !body.isConnected) return;
+      if (seq !== state.renderSeq || !body.isConnected) { flowsRunning=false; return; }
       state.flowsResult = {
         filter: expr, limit: state.flowsLimit,
         rows: asList(data, ['rows']).map((r) => ({
@@ -2724,11 +2751,15 @@ async function viewFlows(main, seq) {
     } catch (err) {
       if (seq === state.renderSeq && body.isConnected) {
         body.innerHTML = errorHtml(err, null);
-        btn.disabled = false;
-        btn.textContent = 'Run query';
+        if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
       }
-    }
-  });
+    } finally { flowsRunning=false; }
+  }
+  $('#flows-run').addEventListener('click', runFlows);
+  $('#flows-limit').addEventListener('change', runFlows);
+  const flowsFresh = state.flowsResult && state.flowsResult.filter === state.flowsFilter.trim() &&
+    (Date.now() - state.flowsResult.ranAt) < 5*60*1000;
+  if (!flowsFresh) runFlows();
 
   /* ---- saved filters CRUD (cheap DB calls, safe to load with the page) ---- */
   async function renderSavedFilters() {
@@ -2761,8 +2792,8 @@ async function viewFlows(main, seq) {
       if (!f) return;
       filterInput.value = f.expression;
       filterInput.dispatchEvent(new Event('input'));
-      toast('Saved filter “' + f.name + '” applied — press Run query to scan.', 'ok');
-      filterInput.focus();
+      toast('Saved filter “' + f.name + '” applied.', 'ok');
+      runFlows();
     }));
     $$('[data-edit-filter]', wrap).forEach((btn) => btn.addEventListener('click', async () => {
       const f = state.savedFilters.find((x) => String(x.id) === btn.dataset.editFilter);
@@ -2916,20 +2947,19 @@ async function viewConversations(main, seq) {
   main.innerHTML =
     '<div class="toolbar"><label>Limit <select id="conv-limit" aria-label="Row limit">' +
     limitOptionsHtml(state.convLimit, [10, 25, 50, 100, 250]) + '</select></label>' +
-    '<button class="btn btn-primary btn-sm" id="conv-run" type="button">Run query</button>' +
+    '<button class="btn btn-primary btn-sm" id="conv-run" type="button">Refresh</button>' +
     '<div class="segmented" role="group" aria-label="Conversation view">' +
     views.map(([v, l]) => '<button type="button" data-conv-view="' + v + '"' +
       (state.convView === v ? ' class="active" aria-pressed="true"' : ' aria-pressed="false"') + '>' + l + '</button>').join('') +
     '</div><span class="spacer"></span><span id="conv-lastrun">' + lastRunHtml(state.convResult) + '</span>' +
     (state.convResult ? '<button class="btn btn-secondary btn-sm" id="conv-csv" type="button">Export CSV</button>' : '') +
-    '</div>' + costNoteHtml('Conversations') + '<div id="conv-body"></div>';
+    '</div>' + '<div id="conv-body"></div>';
 
   const body = $('#conv-body');
   function renderResult() {
     const result = state.convResult;
     if (!result) {
-      body.innerHTML = notRunHtml('No query run yet',
-        'Press Run query to aggregate source → destination pairs from the capture files. Switching between flow bars, matrix and table reuses the same result.');
+      body.innerHTML = loadingHtml('Loading conversations…');
       return;
     }
     const rows = result.rows;
@@ -2977,21 +3007,22 @@ async function viewConversations(main, seq) {
     });
     renderResult();
   }));
-  $('#conv-limit').addEventListener('change', (e) => { state.convLimit = Number(e.target.value) || 50; });
+  $('#conv-limit').addEventListener('change', (e) => { state.convLimit = Number(e.target.value) || 25; runConv(); });
   const csvBtn = $('#conv-csv');
   if (csvBtn) csvBtn.addEventListener('click', () => {
     const r = state.convResult;
     if (r) downloadCsv('netflow-conversations.csv', ['src', 'dst', 'bytes', 'packets', 'flows'],
       r.rows.map((x) => [x.src, x.dst, x.bytes, x.packets, x.flows]));
   });
-  $('#conv-run').addEventListener('click', async () => {
+  let convRunning=false;
+  async function runConv() {
+    if(convRunning) return; convRunning=true;
     const btn = $('#conv-run');
-    btn.disabled = true;
-    btn.textContent = 'Running…';
-    body.innerHTML = loadingHtml('Scanning capture files (nfdump)…');
+    if(btn){btn.disabled=true;btn.textContent='Refreshing…';}
+    if(!state.convResult) body.innerHTML = loadingHtml('Loading conversations…');
     try {
       const data = await apiGet('/api/conversations?limit=' + encodeURIComponent(state.convLimit));
-      if (seq !== state.renderSeq || !body.isConnected) return;
+      if (seq !== state.renderSeq || !body.isConnected) { convRunning=false; return; }
       state.convResult = {
         rows: asList(data, ['rows']).map((r) => ({
           src: r.src, dst: r.dst, bytes: num(r.bytes), packets: num(r.packets), flows: num(r.flows),
@@ -3005,11 +3036,13 @@ async function viewConversations(main, seq) {
     } catch (err) {
       if (seq === state.renderSeq && body.isConnected) {
         body.innerHTML = errorHtml(err, null);
-        btn.disabled = false;
-        btn.textContent = 'Run query';
+        if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
       }
-    }
-  });
+    } finally { convRunning=false; }
+  }
+  $('#conv-run').addEventListener('click', runConv);
+  const convFresh = state.convResult && (Date.now()-state.convResult.ranAt) < 5*60*1000;
+  if (!convFresh) runConv();
 }
 
 /* ============================== alerts (rules + history) ============================== */
@@ -3020,6 +3053,7 @@ const ALERT_METRICS = [
   { value: 'flows_per_sec', label: 'Flows per second' },
   { value: 'gap_seconds', label: 'Flow gap (seconds)' },
   { value: 'disk_percent', label: 'Disk usage (percent)' },
+  { value: 'interface_down', label: 'Interface down / silent' },
 ];
 function alertMetricLabel(metric) {
   const m = ALERT_METRICS.find((x) => x.value === metric);
@@ -3295,22 +3329,54 @@ async function viewSettings(main, seq) {
 }
 
 async function viewProfile(main, seq) {
-  setPage('Profile', 'Your account');
+  setPage('Profile', 'Your account and password');
   let me = state.user || {};
   try { me = await apiGet('/api/me'); } catch (e) {}
   if (seq !== state.renderSeq) return;
-  main.innerHTML = '<section class="card"><h3>' + esc(me.username || '') + '</h3>' +
-    '<p class="muted">Role: ' + esc(me.role || 'viewer') + '</p>' +
-    '<h4>Change password</h4>' +
-    '<label>Current password<input id="pw-cur" type="password" autocomplete="current-password"></label>' +
-    '<label>New password<input id="pw-new" type="password" autocomplete="new-password"></label>' +
-    '<button class="btn btn-primary" id="pw-save" type="button">Change password</button>' +
-    '<p id="pw-msg" class="muted"></p></section>';
-  $('#pw-save').addEventListener('click', async () => {
+  const name = me.username || me.name || 'User';
+  const role = me.role || 'viewer';
+  main.innerHTML =
+    '<div class="profile-grid">' +
+      '<section class="card profile-card profile-id">' +
+        '<span class="profile-avatar" aria-hidden="true">' + esc(name.slice(0, 1).toUpperCase()) + '</span>' +
+        '<h2>' + esc(name) + '</h2>' +
+        '<span class="badge badge-blue">' + esc(role) + '</span>' +
+        '<div class="profile-meta">' +
+          '<div><span>Username</span><strong>' + esc(name) + '</strong></div>' +
+          '<div><span>Role</span><strong>' + esc(role) + '</strong></div>' +
+          '<div><span>Session</span><strong>Signed in</strong></div>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card profile-card">' +
+        '<h3>Change password</h3>' +
+        '<p class="card-sub">Use a long password you do not reuse anywhere else.</p>' +
+        '<form class="profile-form" id="pw-form" novalidate>' +
+          '<label class="field"><span>Current password</span>' +
+            '<input id="pw-cur" type="password" autocomplete="current-password" required></label>' +
+          '<label class="field"><span>New password</span>' +
+            '<input id="pw-new" type="password" autocomplete="new-password" required></label>' +
+          '<label class="field"><span>Confirm new password</span>' +
+            '<input id="pw-confirm" type="password" autocomplete="new-password" required></label>' +
+          '<button class="btn btn-primary" id="pw-save" type="submit">Change password</button>' +
+          '<p id="pw-msg" class="profile-msg" role="status"></p>' +
+        '</form>' +
+      '</section>' +
+    '</div>';
+  $('#pw-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const msg = $('#pw-msg');
+    const cur = $('#pw-cur').value, next = $('#pw-new').value, confirm = $('#pw-confirm').value;
+    msg.className = 'profile-msg';
+    if (!cur || !next) { msg.textContent = 'Enter your current and new password.'; msg.classList.add('err'); return; }
+    if (next.length < 8) { msg.textContent = 'New password must be at least 8 characters.'; msg.classList.add('err'); return; }
+    if (next !== confirm) { msg.textContent = 'New passwords do not match.'; msg.classList.add('err'); return; }
+    const btn = $('#pw-save'); btn.disabled = true; btn.textContent = 'Changing…';
     try {
-      await api('POST', '/api/me/password', { current_password: $('#pw-cur').value, new_password: $('#pw-new').value });
-      $('#pw-msg').textContent = 'Password changed.';
-    } catch (e) { $('#pw-msg').textContent = e.message; }
+      await api('POST', '/api/me/password', { current_password: cur, new_password: next });
+      msg.textContent = 'Password changed.'; msg.classList.add('ok');
+      $('#pw-cur').value = ''; $('#pw-new').value = ''; $('#pw-confirm').value = '';
+    } catch (err) { msg.textContent = err.message || 'Password change failed.'; msg.classList.add('err'); }
+    finally { btn.disabled = false; btn.textContent = 'Change password'; }
   });
 }
 

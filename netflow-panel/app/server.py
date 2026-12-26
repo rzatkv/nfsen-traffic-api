@@ -10,6 +10,7 @@ from .collector import db_size_report, health
 
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 db = None
+_NFDUMP_CACHE = {}
 
 def interfaces():
     merged = {}
@@ -49,10 +50,23 @@ def interfaces():
             "interface_name": f"if{r['ifindex']}", "description": ""})
     totals = {int(r["ifindex"]): r for r in db.all(
         "SELECT ifindex,SUM(in_bytes) in_bytes,SUM(out_bytes) out_bytes FROM daily GROUP BY ifindex")}
+    latest = {}
+    try:
+        for r in db.all("""SELECT b.ifindex,b.bucket_ts,b.in_bytes,b.out_bytes FROM buckets b
+            JOIN (SELECT ifindex,MAX(bucket_ts) m FROM buckets GROUP BY ifindex) x
+            ON x.ifindex=b.ifindex AND x.m=b.bucket_ts"""):
+            latest[int(r["ifindex"])] = r
+    except Exception:
+        pass
     out = []
     for k in sorted(merged):
-        d = merged[k]; t = totals.get(k, {})
+        d = merged[k]; t = totals.get(k, {}); last = latest.get(k, {})
         d["in_bytes"] = int(t.get("in_bytes") or 0); d["out_bytes"] = int(t.get("out_bytes") or 0)
+        # Current speed = exact bytes in the latest 3-minute bucket.
+        d["in_bps"] = int(last.get("in_bytes") or 0) * 8 / 180
+        d["out_bps"] = int(last.get("out_bytes") or 0) * 8 / 180
+        d["last_seen"] = int(last["bucket_ts"]) if last.get("bucket_ts") else None
+        d["status"] = "up" if d["last_seen"] and now() - d["last_seen"] < 900 else "down"
         out.append(d)
     return out
 
@@ -229,7 +243,7 @@ class H(BaseHTTPRequestHandler):
             if ifx and not str(ifx).isdigit():
                 m = {i["interface_name"]: i["ifindex"] for i in interfaces()}
                 ifx = str(m.get(ifx, ""))
-            sql = """SELECT (bucket_ts/?)*? ts, SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
+            sql = """SELECT FLOOR(bucket_ts/?)*? ts, SUM(in_bytes) in_bytes, SUM(out_bytes) out_bytes,
                      SUM(in_packets) in_packets, SUM(out_packets) out_packets, SUM(flows) flows
                      FROM buckets WHERE bucket_ts BETWEEN ? AND ?"""
             args = [step, step, frm, to]
@@ -318,6 +332,10 @@ class H(BaseHTTPRequestHandler):
         if not files:
             return self.send_json({"rows":[], "summary":{"files":0}, "note":"no capture files"})
         limit = min(1000, max(1, int(qv("limit","50"))))
+        cache_key = (path, qv("stat",""), qv("filter",""), limit, files[-1])
+        hit = _NFDUMP_CACHE.get(cache_key)
+        if hit and time.time() - hit[0] < 180:
+            return self.send_json(hit[1])
         stat = qv("stat","srcip")
         agg = {"srcip":"srcip","dstip":"dstip","srcport":"srcport","dstport":"dstport",
                "proto":"proto","srcas":"srcas","dstas":"dstas"}.get(stat,"srcip")
@@ -349,8 +367,10 @@ class H(BaseHTTPRequestHandler):
                     "packets":int(float(d.get("packets",0) or 0)),
                     "flows":int(float(d.get("flows",1) or 1))})
         rows.sort(key=lambda x:-x["bytes"])
-        return self.send_json({"rows":rows,"summary":{"files":len(files),
-            "total_bytes":sum(r["bytes"] for r in rows)}})
+        payload = {"rows":rows,"summary":{"files":len(files),
+            "total_bytes":sum(r["bytes"] for r in rows)}}
+        _NFDUMP_CACHE.clear(); _NFDUMP_CACHE[cache_key] = (time.time(), payload)
+        return self.send_json(payload)
 
     def crud_simple(self, method, path, u):
         table = "saved_filters" if path.startswith("/api/filters") else "alert_rules"

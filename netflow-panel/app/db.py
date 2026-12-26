@@ -114,6 +114,21 @@ class DB:
     def init(self):
         for s in SCHEMA:
             self.q(_sqlite_schema(s) if self.sqlite else s)
+        # Sensible default alert rules, seeded once when none exist.
+        # Fully editable/deletable in the panel afterwards.
+        try:
+            if not self.one("SELECT id FROM alert_rules LIMIT 1"):
+                for name, metric, threshold, cooldown in [
+                    ("Flow gap — no flows received", "gap_seconds", 600, 15),
+                    ("Disk usage high", "disk_percent", 80, 60),
+                    ("Interface down / silent", "interface_down", 1, 15),
+                    ("Traffic spike — volume in window", "bytes", 100_000_000_000, 30),
+                    ("Flow rate spike", "flows_per_sec", 50000, 30),
+                ]:
+                    self.q("INSERT INTO alert_rules(name,metric,threshold,cooldown_min,active) VALUES (?,?,?,?,1)",
+                           (name, metric, threshold, cooldown))
+        except Exception:
+            pass
         if self.sqlite: self.conn.commit()
 
 def hash_password(pw):
