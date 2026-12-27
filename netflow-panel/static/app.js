@@ -821,7 +821,15 @@ async function fetchSeries(iface) {
     in_packets: num(p.in_packets), out_packets: num(p.out_packets),
     flows: num(p.flows), in_bps: p.in_bps!=null?num(p.in_bps):null, out_bps: p.out_bps!=null?num(p.out_bps):null,
   })).filter((p) => !Number.isNaN(p.ts)).sort((a, b) => a.ts - b.ts);
-  return { points, step, from, to };
+  // Axis = bucket extent, never wall-clock "now": buckets are 3-minute
+  // (server minimum step 180s), so a Last-15-minutes axis ending at now
+  // leaves up to a full bucket of empty tail and an unaligned head.
+  // The chart ends at the last complete bucket end.
+  const stepSec = pointStepSeconds(points, num(data && data.step) || step);
+  if (points.length) {
+    return { points, step: stepSec, from: points[0].ts, to: points[points.length - 1].ts + stepSec * 1000 };
+  }
+  return { points, step: stepSec, from, to };
 }
 function pointStepSeconds(points, fallback) {
   if (points.length > 1) {
@@ -852,7 +860,7 @@ function niceCeil(v) {
   if (!(v > 0)) return 1;
   const pow = Math.pow(10, Math.floor(Math.log10(v)));
   const n = v / pow;
-  const nice = n <= 1 ? 1 : n <= 1.5 ? 1.5 : n <= 2 ? 2 : n <= 3 ? 3 : n <= 5 ? 5 : 10;
+  const nice = n <= 1 ? 1 : n <= 1.25 ? 1.25 : n <= 1.5 ? 1.5 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 3 ? 3 : n <= 4 ? 4 : n <= 5 ? 5 : n <= 6 ? 6 : n <= 8 ? 8 : 10;
   return nice * pow;
 }
 
@@ -876,15 +884,29 @@ function drawTimeChart(canvas, series, opts) {
     }
   }
   if (from == null || to == null || to <= from) { from = Date.now() - 3600e3; to = Date.now(); }
-  max = niceCeil(max * 1.08);
-  min = min < 0 ? -niceCeil(-min * 1.08) : 0;
+  // Bucket data: never extend the axis past the last bucket end
+  // (empty tail) and snap the head to the first bucket start.
+  if (opts.stepMs) {
+    let first = null, last = null;
+    for (const s of series) {
+      if (s.hidden || !s.data.length) continue;
+      if (first == null || s.data[0].ts < first) first = s.data[0].ts;
+      const lt = s.data[s.data.length - 1].ts;
+      if (last == null || lt > last) last = lt;
+    }
+    if (last != null) to = Math.min(to, last + opts.stepMs);
+    if (first != null && first > from && first - from <= opts.stepMs) from = first;
+    if (to <= from) to = from + opts.stepMs;
+  }
+  max = niceCeil(max * 1.05);
+  min = min < 0 ? -niceCeil(-min * 1.05) : 0;
   const x = (ts) => padL + ((ts - from) / (to - from)) * plotW;
   const y = (v) => padT + (1 - (v - min) / (max - min)) * plotH;
 
   ctx.clearRect(0, 0, w, h);
   ctx.font = '11px ' + getComputedStyle(document.body).fontFamily;
   // horizontal grid + y labels
-  const rows = 4;
+  const rows = 5;
   ctx.lineWidth = 1;
   for (let i = 0; i <= rows; i++) {
     const v = min + ((max - min) * i) / rows;
@@ -900,14 +922,25 @@ function drawTimeChart(canvas, series, opts) {
   const ticks = Math.max(2, Math.min(7, Math.floor(plotW / 110)));
   ctx.textAlign = 'center'; ctx.textBaseline = 'top';
   for (let i = 0; i <= ticks; i++) {
-    const ts = from + (span * i) / ticks;
+    let ts = from + (span * i) / ticks;
+    if (opts.stepMs) ts = from + Math.round((ts - from) / opts.stepMs) * opts.stepMs;
     const label = span > 2 * 86400e3
       ? new Date(ts).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })
       : span > 86400e3 ? fmtDateTime(ts) : fmtTime(ts);
     ctx.fillStyle = cssVar('--chart-label');
     ctx.fillText(label, Math.min(Math.max(x(ts), padL + 18), padL + plotW - 18), padT + plotH + 6);
   }
-  // series — Grafana-style smooth area with vertical gradient
+  // Bucket values are averages over [ts, ts+step): draw step-after so
+  // each bucket's real level and the variation between buckets stay
+  // visible. Bezier smoothing over ~5 buckets in a 15-minute range
+  // flattened the chart into a misleading solid block.
+  const stepPath = (pts) => {
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i][0], pts[i - 1][1]);
+      ctx.lineTo(pts[i][0], pts[i][1]);
+    }
+  };
   const smoothPath = (pts) => {
     ctx.moveTo(pts[0][0], pts[0][1]);
     for (let i = 0; i < pts.length - 1; i++) {
@@ -926,15 +959,16 @@ function drawTimeChart(canvas, series, opts) {
       const endTs = Math.min(to, s.data[s.data.length - 1].ts + opts.stepMs);
       if (endTs > s.data[s.data.length - 1].ts) pts.push([x(endTs), pts[pts.length - 1][1]]);
     }
+    const path = opts.stepMs ? stepPath : smoothPath;
     if (s.fill) {
       const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
       grad.addColorStop(0, s.color + '59'); grad.addColorStop(0.55, s.color + '26'); grad.addColorStop(1, s.color + '03');
-      ctx.beginPath(); smoothPath(pts);
+      ctx.beginPath(); path(pts);
       ctx.lineTo(pts[pts.length - 1][0], y(Math.max(0, min)));
       ctx.lineTo(pts[0][0], y(Math.max(0, min)));
       ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
     }
-    ctx.beginPath(); smoothPath(pts);
+    ctx.beginPath(); path(pts);
     ctx.strokeStyle = s.color; ctx.lineWidth = 2.2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
     ctx.shadowColor = s.color; ctx.shadowBlur = 5; ctx.stroke(); ctx.shadowBlur = 0;
     const last = pts[pts.length - 1];
@@ -1002,7 +1036,10 @@ function showChartTooltip(inst, e) {
   }
   if (!rows.length) { hideChartTooltip(); return; }
   const tip = $('#chart-tooltip');
-  tip.innerHTML = '<div class="tt-time">' + esc(fmtDateTime(shownTs)) + '</div>' + rows.join('');
+  const bucketLabel = inst.opts.stepMs
+    ? fmtDateTime(shownTs) + ' – ' + fmtTime(shownTs + inst.opts.stepMs) + ' (bucket average)'
+    : fmtDateTime(shownTs);
+  tip.innerHTML = '<div class="tt-time">' + esc(bucketLabel) + '</div>' + rows.join('');
   tip.hidden = false;
   // crosshair + dots
   inst.redraw();
@@ -1361,9 +1398,12 @@ async function renderPanelBody(panel, bodyEl) {
     }
 
     if (panel.type === 'timeseries') {
+      // Device scope: Download and Upload are the same ingress-only
+      // flows, so two identical series overlapped into one dark block.
+      // One honest Throughput series; values stay exact.
       const series = isDevice ? [
-        { label: 'Download — into device', color: colors.down, data: inRate, fill: true },
-        { label: 'Upload — out of device', color: colors.up, data: outRate, fill: true },
+        { label: 'Throughput — one-way (Download = Upload, same flows)', color: colors.down, fill: true,
+          data: points.map((p, i) => ({ ts: p.ts, v: Math.max(inRate[i].v, outRate[i].v) })) },
       ] : [
         { label: 'In', color: colors.down, data: inRate, fill: true },
         { label: 'Out', color: colors.up, data: outRate, fill: true },

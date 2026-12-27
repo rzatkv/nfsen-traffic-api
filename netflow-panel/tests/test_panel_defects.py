@@ -217,3 +217,22 @@ class OneWayLabelsTest(unittest.TestCase):
         self.assertIn("Total volume (one-way)", js)
         # chart holds last bucket value to bucket end
         self.assertIn("stepMs", js)
+
+
+class ChartBucketAxisTest(unittest.TestCase):
+    """Reza 2026-12-27 16:01: flat block + empty tail in Last 15 min."""
+
+    def test_axis_ends_at_last_bucket_not_now(self):
+        js = open(os.path.join(ROOT, "static", "app.js")).read()
+        # fetchSeries aligns axis to bucket extent
+        self.assertIn("points[points.length - 1].ts + stepSec * 1000", js)
+        self.assertIn("from: points[0].ts", js)
+        # drawTimeChart clamps axis to last bucket end
+        self.assertIn("last + opts.stepMs", js)
+
+    def test_step_rendering_and_single_device_series(self):
+        js = open(os.path.join(ROOT, "static", "app.js")).read()
+        self.assertIn("stepPath", js)
+        self.assertIn("opts.stepMs ? stepPath : smoothPath", js)
+        self.assertIn("Throughput — one-way (Download = Upload, same flows)", js)
+        self.assertIn("bucket average", js)
