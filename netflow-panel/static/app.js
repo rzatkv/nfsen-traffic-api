@@ -510,7 +510,7 @@ const demo = (() => {
       const step = Math.max(5, num(q.get('step'), 60));
       return { interface: iface, points: series(iface, from, to, step) };
     }
-    if (p === '/api/daily') {
+    if (p === '/api/daily' || p === '/api/usage') {
       const to = parseTs(q.get('to')) || Date.now();
       const from = parseTs(q.get('from')) || to - 14 * 86400e3;
       const rows = [];
@@ -919,6 +919,13 @@ function drawTimeChart(canvas, series, opts) {
   for (const s of series) {
     if (s.hidden || !s.data.length) continue;
     const pts = s.data.map((d) => [x(d.ts), y(d.v)]);
+    // Bucket values cover [ts, ts+step): hold the last value to the
+    // bucket end (capped at axis end) so a live chart does not show
+    // a misleading empty tail while the next bucket collects.
+    if (opts.stepMs && s.data.length) {
+      const endTs = Math.min(to, s.data[s.data.length - 1].ts + opts.stepMs);
+      if (endTs > s.data[s.data.length - 1].ts) pts.push([x(endTs), pts[pts.length - 1][1]]);
+    }
     if (s.fill) {
       const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
       grad.addColorStop(0, s.color + '59'); grad.addColorStop(0.55, s.color + '26'); grad.addColorStop(1, s.color + '03');
@@ -1306,7 +1313,7 @@ function normalizePanel(p, index) {
     type: PANEL_TYPES.some((t) => t.value === p.type) ? p.type : 'timeseries',
     title: p.title || panelTypeLabel(p.type || 'timeseries'),
     // Default Traffic/Throughput/Utilisation panels are TOTAL DEVICE
-    // (all interfaces, in+out ~31 Gbps), never a single interface.
+    // (all interfaces, one-way throughput), never a single interface.
     interface: (p.interface === '__device__' || (!p.scope && ['Traffic','Throughput','Utilisation'].includes(p.title))) ? '__device__' : (p.interface || ''),
     scope: p.interface === '__device__' || (!p.scope && ['Traffic','Throughput','Utilisation'].includes(p.title)) ? 'device' : (p.scope || 'interface'),
     x: Math.max(0, Math.min(11, Math.round(num(p.x, 0)))),
@@ -1354,7 +1361,6 @@ async function renderPanelBody(panel, bodyEl) {
     }
 
     if (panel.type === 'timeseries') {
-      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
       const series = isDevice ? [
         { label: 'Download — into device', color: colors.down, data: inRate, fill: true },
         { label: 'Upload — out of device', color: colors.up, data: outRate, fill: true },
@@ -1363,10 +1369,9 @@ async function renderPanelBody(panel, bodyEl) {
         { label: 'Out', color: colors.up, data: outRate, fill: true },
       ];
       bodyEl.innerHTML = '<canvas class="chart" aria-label="' + esc(panel.title) + ' chart"></canvas>' + legendHtml(series, fmtBps);
-      const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to });
+      const inst = mountChart($('canvas.chart', bodyEl), series, { format: fmtBps, from, to, stepMs: stepSec * 1000 });
       wireLegend(bodyEl, inst);
     } else if (panel.type === 'stat' && isDevice) {
-      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
       const peakTotal = Math.max(...points.map((p) => Math.max(p.in_bps || 0, p.out_bps || 0)));
       const totalVol = points.reduce((s2, p) => s2 + Math.max(p.in_bytes, p.out_bytes), 0);
       bodyEl.innerHTML = '<div class="stat-split">' +
@@ -1404,13 +1409,12 @@ async function renderPanelBody(panel, bodyEl) {
         if (su && su.isConnected) drawSparkline(su, outRate, colors.up);
       });
     } else if (panel.type === 'gauge' && isDevice) {
-      const totalRate = points.map((p, i) => ({ ts: p.ts, v: inRate[i].v + outRate[i].v }));
       const peakTotal = Math.max(...points.map((p) => Math.max(p.in_bps || 0, p.out_bps || 0)), 1);
       const liveTotal = Math.max(liveIn, liveOut);
       bodyEl.innerHTML = '<div class="gauge-panel"><canvas width="260" height="170" style="width:260px;height:170px" aria-label="Total device speed gauge"></canvas>' +
         '<div class="gauge-value">' + esc(fmtBps(liveTotal)) + '</div>' +
         '<div class="gauge-sub">Throughput (one-way, all interfaces) · Download ' + esc(fmtBps(liveIn)) +
-        ' · Upload ' + esc(fmtBps(liveOut)) + ' · peak total ' + esc(fmtBps(peakTotal)) + '</div></div>';
+        ' · Upload ' + esc(fmtBps(liveOut)) + ' · peak ' + esc(fmtBps(peakTotal)) + ' in range · ingress-only flows: in and out are the same flows, so they match</div></div>';
       const canvas = $('canvas', bodyEl);
       requestAnimationFrame(() => { if (canvas.isConnected) drawGauge(canvas, (liveTotal / peakTotal) * 100, true); });
     } else if (panel.type === 'gauge') {
@@ -1438,12 +1442,12 @@ async function renderPanelBody(panel, bodyEl) {
         return '<tr><td>' + esc(fmtDateTime(p.ts)) + '</td>' +
            '<td class="num">' + esc(fmtBps(inRate[idx].v)) + '</td>' +
           '<td class="num">' + esc(fmtBps(outRate[idx].v)) + '</td>' +
-          '<td class="num">' + esc(fmtBytes(p.in_bytes + p.out_bytes)) + '</td>' +
-          '<td class="num">' + esc(fmtInt(p.in_packets + p.out_packets)) + '</td>' +
+          '<td class="num">' + esc(fmtBytes(isDevice ? Math.max(p.in_bytes, p.out_bytes) : p.in_bytes + p.out_bytes)) + '</td>' +
+          '<td class="num">' + esc(fmtInt(isDevice ? Math.max(p.in_packets, p.out_packets) : p.in_packets + p.out_packets)) + '</td>' +
           '<td class="num">' + esc(fmtInt(p.flows)) + '</td></tr>';
       }).join('');
       bodyEl.innerHTML = '<div class="mini-table-wrap"><table class="mini"><thead><tr>' +
-        '<th>Time</th><th class="num">In</th><th class="num">Out</th><th class="num">Volume</th>' +
+        '<th>Time</th><th class="num">In</th><th class="num">Out</th><th class="num">Volume' + (isDevice ? ' (one-way)' : '') + '</th>' +
         '<th class="num">Packets</th><th class="num">Flows</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
     }
   } catch (err) {
@@ -1692,7 +1696,7 @@ async function viewDashboard(main, seq, id, keepData) {
   const combined = throughput;
   const deviceStrip =
     '<section class="card card-pad device-card"><div class="device-head">' +
-    '<div><h3>Total device speed</h3><p class="muted">Download = traffic entering the device, Upload = traffic leaving the device (all interfaces, latest 3-minute bucket). Throughput is the one-way flow total (in and out are the same flows, never added).</p></div>' +
+    '<div><h3>Total device speed</h3><p class="muted">Download = traffic entering the device, Upload = traffic leaving the device (all interfaces, latest 3-minute bucket). Throughput is the one-way flow total (in and out are the same flows, never added). Flows are ingress-only, so Download and Upload match here — that is the flow reality, not measured equal download/upload.</p></div>' +
     '<div class="device-speed"><div class="stat-dir stat-down"><div class="stat-dir-label">Download — into device</div>' +
      '<div class="stat-value">' + esc(fmtBps(ingress)) + '</div>' +
      '<div class="stat-sub">Upload — out of device ' + esc(fmtBps(egress)) + '</div></div>' +
@@ -1739,8 +1743,8 @@ function buildPanelEl(panel, grid) {
   el.style.gridRow = (panel.y + 1) + ' / span ' + panel.h;
   el.innerHTML =
     '<header class="panel-header" title="Drag to move">' +
-    '<h3 class="panel-title">' + esc(panel.title) +
-    (panel.interface === '__device__' ? '<small>All interfaces · total (in + out)</small>' : panel.interface ? '<small>' + esc(panel.interface) + '</small>' : '') + '</h3>' +
+    '<h3 class="panel-title">' + esc(panel.type === 'gauge' && panel.interface === '__device__' && panel.title === 'Utilisation' ? 'Throughput' : panel.title) +
+    (panel.interface === '__device__' ? '<small>All interfaces · one-way throughput</small>' : panel.interface ? '<small>' + esc(panel.interface) + '</small>' : '') + '</h3>' +
     '<div class="panel-tools">' +
     '<button class="icon-btn" data-act="edit" type="button" title="Edit panel" aria-label="Edit panel">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
@@ -1862,7 +1866,7 @@ function attachResize(panel, el, grid) {
 }
 
 function panelFormFields(panel) {
-  const ifaceOptions = [{ value: '__device__', label: 'All interfaces — total device (in + out)' }, { value: '', label: panel.type === 'top' ? 'All interfaces' : 'First interface' }]
+  const ifaceOptions = [{ value: '__device__', label: 'All interfaces — total device (one-way)' }, { value: '', label: panel.type === 'top' ? 'All interfaces' : 'First interface' }]
     .concat(state.interfaces.map((i) => {
       const name = ifaceName(i);
       const desc = i.description ? ' — ' + i.description : '';
@@ -2013,7 +2017,7 @@ async function viewExplore(main, seq) {
         '<td class="num">' + esc(fmtInt(p.in_packets + p.out_packets)) + '</td>' +
         '<td class="num">' + esc(fmtInt(p.flows)) + '</td></tr>').join('') +
       '</tbody></table></div>';
-    const inst = mountChart($('#explore-chart', body), series, { format, from, to });
+    const inst = mountChart($('#explore-chart', body), series, { format, from, to, stepMs: stepSec * 1000 });
     wireLegend(body, inst);
   } catch (err) {
     if (seq === state.renderSeq && body.isConnected) body.innerHTML = errorHtml(err, null);
@@ -2100,7 +2104,7 @@ async function viewDaily(main, seq) {
     '<label>From <input type="date" id="daily-from" value="' + esc(state.dailyFrom) + '" style="width:auto"></label>' +
     '<label>To <input type="date" id="daily-to" value="' + esc(state.dailyTo) + '" style="width:auto"></label>' +
     '<label>Granularity <select id="daily-gran" style="width:auto">' +
-    ['hour','day','month','year'].map(g=>'<option value="'+g+'"'+(state.dailyGran===g?' selected':'')+'>'+g[0].toUpperCase()+g.slice(1)+'ly</option>').join('') +
+    [['hour','Hourly'],['day','Daily'],['month','Monthly'],['year','Yearly']].map(([g,l])=>'<option value="'+g+'"'+(state.dailyGran===g?' selected':'')+'>'+l+'</option>').join('') +
     '</select></label>' +
     '<button class="btn btn-primary btn-sm" id="daily-apply" type="button">Apply</button>' +
     '<span class="spacer"></span>' +
@@ -2146,23 +2150,23 @@ async function viewDaily(main, seq) {
 
     body.innerHTML =
       '<div class="stat-cards">' +
-      kpi('Total volume', fmtBytes(totalIn + totalOut), dates.length + ' days') +
-      kpi('Received', fmtBytes(totalIn), ((totalIn / Math.max(1, totalIn + totalOut)) * 100).toFixed(0) + '% of total') +
-      kpi('Sent', fmtBytes(totalOut), ((totalOut / Math.max(1, totalIn + totalOut)) * 100).toFixed(0) + '% of total') +
-      kpi('Busiest day', fmtBytes(busiest.total_bytes), busiest.interface + ' · ' + busiest.date) +
+      kpi('Total volume (one-way)', fmtBytes(Math.max(totalIn, totalOut)), dates.length + ' days · in/out are the same flows, never added') +
+      kpi('Received (in)', fmtBytes(totalIn), 'into interfaces') +
+      kpi('Sent (out)', fmtBytes(totalOut), 'out of interfaces') +
+      kpi('Busiest interface-day', fmtBytes(busiest.total_bytes), busiest.interface + ' · ' + busiest.date + ' · in + out on that interface') +
       '</div>' +
-      '<section class="card card-pad"><h3 style="margin-bottom:10px">Daily volume (all interfaces)</h3>' +
+      '<section class="card card-pad"><h3 style="margin-bottom:10px">Daily volume (all interfaces) — In and Out are the same flows, not additive</h3>' +
       '<div style="height:280px"><canvas id="daily-chart" style="width:100%;height:100%;display:block" aria-label="Daily volume chart"></canvas></div>' +
       '<div class="legend"><span><span class="swatch" style="display:inline-block;background:' + esc(colors.down) + '"></span> In</span>' +
       '<span><span class="swatch" style="display:inline-block;background:' + esc(colors.up) + '"></span> Out</span></div></section>' +
       '<h3 style="margin:20px 0 10px">Breakdown</h3>' +
       '<div class="table-wrap"><table class="data"><thead><tr><th>Date</th><th>Interface</th>' +
-      '<th class="num">In</th><th class="num">Out</th><th class="num">Total</th><th class="num">Share</th></tr></thead><tbody>' +
+      '<th class="num">In</th><th class="num">Out</th><th class="num">In + Out (interface)</th><th class="num">Share</th></tr></thead><tbody>' +
       rows.map((r) => '<tr><td>' + esc(r.date) + '</td><td><span class="cell-main">' + esc(r.interface) + '</span></td>' +
         '<td class="num">' + esc(fmtBytes(r.in_bytes)) + '</td>' +
         '<td class="num">' + esc(fmtBytes(r.out_bytes)) + '</td>' +
         '<td class="num"><strong>' + esc(fmtBytes(r.total_bytes)) + '</strong></td>' +
-        '<td class="num">' + ((r.total_bytes / Math.max(1, totalIn + totalOut)) * 100).toFixed(1) + '%</td></tr>').join('') +
+        '<td class="num">' + ((r.total_bytes / Math.max(1, rows.reduce((s2, r2) => s2 + r2.total_bytes, 0))) * 100).toFixed(1) + '%</td></tr>').join('') +
       '</tbody></table></div>';
 
     const canvas = $('#daily-chart', body);

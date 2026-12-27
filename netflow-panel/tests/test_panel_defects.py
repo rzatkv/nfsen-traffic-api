@@ -206,3 +206,14 @@ class PreviousKeyLastUsed(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OneWayLabelsTest(unittest.TestCase):
+    def test_no_in_plus_out_device_labels(self):
+        js = open(os.path.join(ROOT, "static", "app.js")).read()
+        self.assertNotIn("total (in + out)", js)
+        self.assertNotIn("total device (in + out)", js)
+        self.assertIn("one-way throughput", js)
+        self.assertIn("Total volume (one-way)", js)
+        # chart holds last bucket value to bucket end
+        self.assertIn("stepMs", js)
