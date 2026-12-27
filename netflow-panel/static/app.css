@@ -574,3 +574,57 @@ table.data{min-width:640px}
 }
 
 .code-block{background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;overflow-x:auto;font-family:var(--mono);font-size:.85em;line-height:1.55;white-space:pre-wrap;word-break:break-all;margin:10px 0}
+
+/* ---- 2026-12-27 defect round: devices/docs + metadata visibility ---- */
+.row-meta{display:none}
+.search-input{min-width:0;max-width:100%}
+.cell-path{white-space:normal;word-break:break-all}
+.docs-card{margin-bottom:16px}
+.docs-card h3{margin:14px 0 8px}
+.docs-card h3:first-child{margin-top:0}
+.docs-card p{line-height:1.55}
+.code-block{background:var(--panel-2);border:1px solid var(--border);border-radius:10px;
+  padding:12px 14px;overflow-x:auto;font-family:var(--mono);font-size:13px;line-height:1.5;
+  white-space:pre;max-width:100%}
+@media (max-width:760px){
+  /* Last sign-in / Last used / Expires / device IP stay visible on a
+     phone without sideways table hunting: they repeat as a sub-line
+     under the row name (the columns remain for wider screens). */
+  .row-meta{display:block}
+  .search-input{flex:1 1 160px}
+}
+.devices-table{min-width:0}
+.devices-table th,.devices-table td{padding:11px 10px}
+.devices-table .cell-path{max-width:210px}
+.cell-wrap{white-space:normal;max-width:190px}
+.search-input{background:var(--panel-2);color:var(--text);border:1px solid var(--border);
+  border-radius:10px;min-height:42px;padding:9px 12px}
+@media (max-width:760px){
+  /* Keep name + status + actions on-screen; the hidden columns repeat
+     as the .row-meta sub-line under the name. */
+  .devices-table th:nth-child(2),.devices-table td:nth-child(2),
+  .devices-table th:nth-child(4),.devices-table td:nth-child(4),
+  .devices-table th:nth-child(5),.devices-table td:nth-child(5),
+  .devices-table th:nth-child(6),.devices-table td:nth-child(6),
+  .devices-table th:nth-child(7),.devices-table td:nth-child(7),
+  .devices-table th:nth-child(8),.devices-table td:nth-child(8){display:none}
+  .keys-table th:nth-child(2),.keys-table td:nth-child(2),
+  .keys-table th:nth-child(3),.keys-table td:nth-child(3),
+  .keys-table th:nth-child(5),.keys-table td:nth-child(5),
+  .keys-table th:nth-child(6),.keys-table td:nth-child(6),
+  .keys-table th:nth-child(7),.keys-table td:nth-child(7){display:none}
+  .users-table th:nth-child(4),.users-table td:nth-child(4),
+  .users-table th:nth-child(5),.users-table td:nth-child(5){display:none}
+  .devices-table,.keys-table,.users-table{min-width:0}
+}
+@media (max-width:760px){
+  .devices-table th:nth-child(3),.devices-table td:nth-child(3),
+  .keys-table th:nth-child(4),.keys-table td:nth-child(4){display:none}
+  .devices-table td,.keys-table td,.users-table td{padding:10px 8px}
+}
+@media (max-width:760px){
+  .devices-table td:first-child,.keys-table td:first-child,.users-table td:first-child{white-space:normal}
+  .row-meta{white-space:normal;word-break:break-word}
+  .docs-card .cell-wrap{max-width:220px}
+}
+table.data.devices-table,table.data.keys-table,table.data.users-table{min-width:0}

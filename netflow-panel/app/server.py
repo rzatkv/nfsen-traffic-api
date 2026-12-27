@@ -143,6 +143,18 @@ def import_previous_key():
         if db.sqlite: db.conn.commit()
 
 
+def parse_expiry(v):
+    """API-key expiry from the UI: epoch seconds, ISO string, or None."""
+    if v in (None, ""): return None
+    if isinstance(v, (int, float)): return int(v / 1000) if v > 1e12 else int(v)
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
 def parse_flow_csv(text):
     """Parse real nfdump -o csv output. Header uses abbreviated names:
     ts,te,td,sa,da,sp,dp,pr,flg,fwd,stos,ipkt,ibyt,opkt,obyt,in,out,srcas,dstas
@@ -193,14 +205,17 @@ class H(BaseHTTPRequestHandler):
         if "nf_session" not in c: return None
         s = db.one("SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?",
                    (sha256(c["nf_session"].value), now()))
-        return db.one("SELECT id,username,role FROM users WHERE id=? AND active=1",
-                      (s["user_id"],)) if s else None
+        u = db.one("SELECT id,username,role,created_at,last_login_at FROM users "
+                   "WHERE id=? AND active=1", (s["user_id"],)) if s else None
+        if u: u["last_login"] = u.get("last_login_at")
+        return u
     def api_key_ok(self, scope="read"):
         tok = (self.headers.get("Authorization", "").replace("Bearer ", "")
                or self.headers.get("X-API-Token", ""))
         if not tok: return False
         k = db.one("SELECT * FROM api_keys WHERE key_hash=? AND active=1", (sha256(tok),))
         if not k or scope not in (k["scopes"] or ""): return False
+        if k.get("expires_at") and int(k["expires_at"]) <= now(): return False
         db.q("UPDATE api_keys SET last_used_at=? WHERE id=?", (now(), k["id"]))
         if db.sqlite: db.conn.commit()
         return True
@@ -247,9 +262,12 @@ class H(BaseHTTPRequestHandler):
             if not u or not check_password(b.get("password", ""), u["password_hash"]):
                 return self.send_json({"error": "invalid credentials"}, 401)
             tok = secrets.token_urlsafe(32)
-            db.q("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)", (sha256(tok), u["id"], now() + 7 * 86400))
+            ts = now()
+            db.q("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)", (sha256(tok), u["id"], ts + 7 * 86400))
+            db.q("UPDATE users SET last_login_at=? WHERE id=?", (ts, u["id"]))
             if db.sqlite: db.conn.commit()
-            return self.send_json({"username": u["username"], "role": u["role"]},
+            return self.send_json({"id": u["id"], "username": u["username"], "role": u["role"],
+                                   "last_login_at": ts, "last_login": ts},
                 cookie=f"nf_session={tok}; HttpOnly; Path=/; SameSite=Lax; Max-Age={7*86400}")
         if path == "/api/auth/logout":
             return self.send_json({"ok": True}, cookie="nf_session=; Path=/; Max-Age=0")
@@ -399,6 +417,8 @@ class H(BaseHTTPRequestHandler):
             return self.crud_simple(method, path, u)
         if path.startswith("/api/dashboards"):
             return self.crud_dashboards(method, path, u)
+        if path.startswith("/api/devices"):
+            return self.crud_devices(method, path, u)
         if path.startswith("/api/users"):
             if not self.require(admin=True): return
             return self.crud_users(method, path)
@@ -528,11 +548,86 @@ class H(BaseHTTPRequestHandler):
         if db.sqlite: db.conn.commit()
         return self.send_json({"ok": True})
 
+    def crud_devices(self, method, path, u):
+        parts = path.split("/")
+        if method == "GET":
+            rows = db.all("SELECT * FROM devices ORDER BY id")
+            last = db.one("SELECT MAX(bucket_ts) m FROM buckets")
+            last_ts = int(last["m"]) if last and last["m"] else None
+            try: iface_count = len(interfaces())
+            except Exception: iface_count = 0
+            for r in rows:
+                r["enabled"] = bool(r["active"])
+                r["dashboards"] = (db.one(
+                    "SELECT COUNT(*) c FROM dashboards WHERE device=?",
+                    (r["name"],)) or {}).get("c", 0)
+                # The installed exporter feeds every collected interface;
+                # other devices report only their own dashboards until
+                # per-device collection exists. Never invent a count.
+                r["interfaces"] = iface_count if r["name"] == os.environ.get(
+                    "ROUTER_NAME", "Cisco7606") else 0
+                r["last_seen"] = last_ts if r["interfaces"] else None
+                if not r["active"]:
+                    r["status"] = "Disabled"
+                elif r["last_seen"] and now() - r["last_seen"] < 900:
+                    r["status"] = "Connected"
+                elif r["interfaces"]:
+                    r["status"] = "No recent flows"
+                else:
+                    r["status"] = "Configured"
+            return self.send_json({"devices": rows})
+        if u["role"] != "admin":
+            return self.send_json({"error": "admin only"}, 403)
+        b = self.body()
+        def valid():
+            import ipaddress
+            name = str(b.get("name") or "").strip()
+            ip = str(b.get("ip") or "").strip()
+            if not name: return None, "Device name is required."
+            if ip:
+                try: ipaddress.ip_address(ip)
+                except ValueError: return None, "IP address is not valid."
+            try: port = int(b.get("udp_port") or 9996)
+            except (TypeError, ValueError): return None, "UDP port is not valid."
+            if not 1 <= port <= 65535: return None, "UDP port must be 1-65535."
+            active = b.get("active", b.get("enabled", 1))
+            return (name, ip, str(b.get("flow_dir") or "").strip(), port,
+                    str(b.get("description") or "").strip(),
+                    1 if active in (1, True, "1", "true") else 0), None
+        if method == "POST":
+            vals, err = valid()
+            if err: return self.send_json({"error": err}, 400)
+            try:
+                cur = db.q("""INSERT INTO devices(name,ip,flow_dir,udp_port,description,active,created_at,updated_at,manual)
+                              VALUES (?,?,?,?,?,?,?,?,1)""", vals + (now(), now()))
+            except Exception:
+                return self.send_json({"error": "A device with this name already exists."}, 409)
+            if db.sqlite: db.conn.commit()
+            return self.send_json({"id": cur.lastrowid}, 201)
+        did = int(parts[3])
+        if method == "PUT":
+            vals, err = valid()
+            if err: return self.send_json({"error": err}, 400)
+            try:
+                db.q("""UPDATE devices SET name=?,ip=?,flow_dir=?,udp_port=?,description=?,
+                        active=?,updated_at=?,manual=1 WHERE id=?""",
+                     vals + (now(), did))
+            except Exception:
+                return self.send_json({"error": "A device with this name already exists."}, 409)
+        elif method == "DELETE":
+            db.q("DELETE FROM devices WHERE id=?", (did,))
+        if db.sqlite: db.conn.commit()
+        return self.send_json({"ok": True})
+
     def crud_users(self, method, path):
         parts = path.split("/")
         if method == "GET":
-            return self.send_json({"users": db.all(
-                "SELECT id,username,role,active,created_at FROM users ORDER BY id")})
+            rows = db.all("SELECT id,username,role,active,created_at,last_login_at "
+                          "FROM users ORDER BY id")
+            for r in rows:
+                r["enabled"] = bool(r["active"])
+                r["last_login"] = r.get("last_login_at")
+            return self.send_json({"users": rows})
         b = self.body()
         if method == "POST":
             cur = db.q("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)",
@@ -541,8 +636,12 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"id": cur.lastrowid}, 201)
         uid = int(parts[3])
         if method == "PUT":
-            db.q("UPDATE users SET role=?,active=? WHERE id=?",
-                 (b.get("role", "viewer"), int(b.get("active", 1)), uid))
+            cur = db.one("SELECT username FROM users WHERE id=?", (uid,))
+            if not cur: return self.send_json({"error": "user not found"}, 404)
+            active = b.get("active", b.get("enabled", 1))
+            db.q("UPDATE users SET username=?,role=?,active=? WHERE id=?",
+                 (b.get("username") or cur["username"], b.get("role", "viewer"),
+                  1 if active in (1, True, "1", "true") else 0, uid))
             if b.get("password"):
                 db.q("UPDATE users SET password_hash=? WHERE id=?", (hash_password(b["password"]), uid))
         elif method == "DELETE":
@@ -554,24 +653,29 @@ class H(BaseHTTPRequestHandler):
         parts = path.split("/")
         if method == "GET":
             import_previous_key()
-            rows=db.all("SELECT id,name,prefix,scopes,active,created_at,last_used_at FROM api_keys ORDER BY id")
+            rows=db.all("SELECT id,name,prefix,scopes,active,created_at,last_used_at,expires_at "
+                        "FROM api_keys ORDER BY id")
             for r in rows:
                 r["enabled"]=bool(r["active"]); r["role"]="admin" if "admin" in (r["scopes"] or "") else "viewer"
-                r["expires_at"]=None
             return self.send_json({"keys": rows})
         b = self.body()
         if method == "POST":
             key = "nf_" + secrets.token_urlsafe(32)
-            cur = db.q("""INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at)
-                          VALUES (?,?,?,?,?)""",
-                       (b.get("name", "key"), sha256(key), key[:10], b.get("scopes") or ("read admin" if b.get("role")=="admin" else "read"), now()))
+            cur = db.q("""INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at,expires_at)
+                          VALUES (?,?,?,?,?,?)""",
+                       (b.get("name", "key"), sha256(key), key[:10], b.get("scopes") or ("read admin" if b.get("role")=="admin" else "read"), now(), parse_expiry(b.get("expires_at"))))
             if db.sqlite: db.conn.commit()
             return self.send_json({"id": cur.lastrowid, "key": key}, 201)  # shown once
         kid = int(parts[3])
         if method == "PUT":
-            db.q("UPDATE api_keys SET name=?,scopes=?,active=? WHERE id=?",
-                 (b.get("name", "key"), b.get("scopes") or ("read admin" if b.get("role")=="admin" else "read"),
-                  int(b.get("active", b.get("enabled", 1))), kid))
+            cur = db.one("SELECT name,scopes,active,expires_at FROM api_keys WHERE id=?", (kid,))
+            if not cur: return self.send_json({"error": "api key not found"}, 404)
+            active = b.get("active", b.get("enabled", cur["active"]))
+            db.q("UPDATE api_keys SET name=?,scopes=?,active=?,expires_at=? WHERE id=?",
+                 (b.get("name") or cur["name"],
+                  b.get("scopes") or (("read admin" if b.get("role")=="admin" else "read") if b.get("role") else cur["scopes"]),
+                  1 if active in (1, True, "1", "true") else 0,
+                  parse_expiry(b["expires_at"]) if "expires_at" in b else cur["expires_at"], kid))
         elif method == "DELETE":
             db.q("DELETE FROM api_keys WHERE id=?", (kid,))
         if db.sqlite: db.conn.commit()

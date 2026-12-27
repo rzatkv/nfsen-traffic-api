@@ -335,6 +335,10 @@ const demo = (() => {
       { id: 2, username: 'noc-operator', role: 'viewer', enabled: true, created_at: '2026-02-11T14:03:00Z', last_login: new Date(Date.now() - 86400e3).toISOString() },
       { id: 3, username: 'auditor', role: 'viewer', enabled: false, created_at: '2026-03-02T08:40:00Z', last_login: null },
     ],
+    devices: [
+      { id: 1, name: 'Cisco7606', ip: '172.16.1.233', flow_dir: '/data/nfsen-ng/live/Cisco7606', udp_port: 9996, description: 'Flow exporter configured at install', active: 1, enabled: true, status: 'Connected', interfaces: 31, dashboards: 1, last_seen: Math.floor(Date.now() / 1000) - 90 },
+      { id: 2, name: 'edge-router-2', ip: '172.16.1.240', flow_dir: '/data/nfsen-ng/live/edge-router-2', udp_port: 9996, description: 'Spare exporter', active: 0, enabled: false, status: 'Disabled', interfaces: 0, dashboards: 0, last_seen: null },
+    ],
     keys: [
       { id: 1, name: 'grafana-exporter', prefix: 'nfk_live_9f2c', role: 'viewer', enabled: true, created_at: '2026-01-20T10:00:00Z', last_used_at: new Date(Date.now() - 42e4).toISOString(), expires_at: null },
       { id: 2, name: 'billing-sync', prefix: 'nfk_live_41ab', role: 'viewer', enabled: true, created_at: '2026-04-08T16:22:00Z', last_used_at: new Date(Date.now() - 7200e3).toISOString(), expires_at: '2027-04-08T00:00:00Z' },
@@ -552,6 +556,33 @@ const demo = (() => {
       }
       if (method === 'DELETE' && id) {
         store.dashboards = store.dashboards.filter((x) => String(x.id) !== id);
+        return { ok: true };
+      }
+    }
+    const deviceMatch = p.match(/^\/api\/devices(?:\/(.+))?$/);
+    if (deviceMatch) {
+      const id = deviceMatch[1] ? decodeURIComponent(deviceMatch[1]) : null;
+      if (method === 'GET') return { devices: clone(store.devices) };
+      if (method === 'POST') {
+        const d = { id: ++seq, name: body.name, ip: body.ip || '', flow_dir: body.flow_dir || '',
+          udp_port: body.udp_port || 9996, description: body.description || '',
+          active: body.enabled === false ? 0 : 1, enabled: body.enabled !== false,
+          status: body.enabled === false ? 'Disabled' : 'Configured', interfaces: 0, dashboards: 0, last_seen: null };
+        store.devices.push(d);
+        return clone(d);
+      }
+      if (method === 'PUT' && id) {
+        const d = store.devices.find((x) => String(x.id) === id);
+        if (!d) fail(404, 'Device not found.');
+        Object.assign(d, { name: body.name || d.name, ip: body.ip != null ? body.ip : d.ip,
+          flow_dir: body.flow_dir != null ? body.flow_dir : d.flow_dir,
+          udp_port: body.udp_port || d.udp_port, description: body.description != null ? body.description : d.description,
+          active: body.enabled === false ? 0 : 1, enabled: body.enabled !== false,
+          status: body.enabled === false ? 'Disabled' : (d.status === 'Disabled' ? 'Configured' : d.status) });
+        return clone(d);
+      }
+      if (method === 'DELETE' && id) {
+        store.devices = store.devices.filter((x) => String(x.id) !== id);
         return { ok: true };
       }
     }
@@ -2164,6 +2195,154 @@ async function viewDaily(main, seq) {
   }
 }
 
+
+/* ============================== devices ============================== */
+async function viewDevices(main, seq) {
+  setPage('Devices', 'Flow exporters connected to this collector');
+  main.innerHTML = loadingHtml('Loading devices…');
+  let devices;
+  try {
+    devices = asList(await apiGet('/api/devices'), ['devices']);
+  } catch (err) {
+    if (seq !== state.renderSeq) return;
+    main.innerHTML = errorHtml(err, 'retry-btn');
+    const r = $('#retry-btn'); if (r) r.addEventListener('click', () => renderRoute());
+    return;
+  }
+  if (seq !== state.renderSeq) return;
+  const isAdmin = state.user && state.user.role === 'admin';
+  const statusBadge = (d) => {
+    const st = d.status || (d.active ? 'Configured' : 'Disabled');
+    const cls = st === 'Connected' ? 'badge-ok' : st === 'Disabled' ? 'badge-err' : 'badge-warn';
+    return '<span class="badge ' + cls + '">' + esc(st) + '</span>';
+  };
+  const rowHtml = (d) =>
+    '<tr><td><span class="cell-main">' + esc(d.name || '—') + '</span>' +
+      '<span class="cell-sub row-meta">' + esc(d.ip || 'No IP set') +
+      (d.udp_port ? ' · UDP ' + esc(d.udp_port) : '') +
+      ' · ' + esc(d.status || (d.active ? 'Configured' : 'Disabled')) + '</span></td>' +
+    '<td class="mono">' + esc(d.ip || '—') + '</td>' +
+    '<td>' + statusBadge(d) + '</td>' +
+    '<td class="mono cell-path">' + esc(d.flow_dir || '—') + '</td>' +
+    '<td>' + esc(d.udp_port != null ? d.udp_port : '—') + '</td>' +
+    '<td>' + esc(d.interfaces != null ? d.interfaces : '—') + '</td>' +
+    '<td>' + esc(d.dashboards != null ? d.dashboards : '—') + '</td>' +
+    '<td class="cell-wrap">' + esc(d.description || '—') + '</td>' +
+    '<td><div class="row-actions">' +
+    (isAdmin
+      ? '<button class="icon-btn" data-edit-device="' + esc(d.id) + '" type="button" title="Edit device" aria-label="Edit device">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
+        '<button class="icon-btn" data-delete-device="' + esc(d.id) + '" type="button" title="Delete device" aria-label="Delete device">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>'
+      : '') +
+    '</div></td></tr>';
+  main.innerHTML =
+    '<div class="toolbar"><span class="muted">' + devices.length + ' device' + (devices.length === 1 ? '' : 's') +
+    ' · Exporters send NetFlow to this collector; the IP shown is the exporter address.</span>' +
+    '<span class="spacer"></span>' +
+    '<input class="search-input" id="device-search" type="search" placeholder="Search name, IP, description…" aria-label="Search devices">' +
+    (isAdmin ? '<button class="btn btn-primary" id="new-device" type="button">+ Add device</button>' : '') + '</div>' +
+    (devices.length
+      ? '<div class="table-wrap"><table class="data devices-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th>' +
+        '<th>Capture directory</th><th>UDP port</th><th>Interfaces</th><th>Dashboards</th><th>Description</th><th></th></tr></thead>' +
+        '<tbody id="device-rows">' + devices.map(rowHtml).join('') + '</tbody></table></div>' +
+        '<div class="card empty" id="device-empty" hidden><h3>No matching devices</h3><p>Try a different search.</p></div>'
+      : '<div class="card empty"><h3>No devices</h3><p>Add the first flow exporter.</p></div>');
+
+  const fieldsFor = (d) => [
+    { name: 'name', label: 'Device name', value: d ? d.name || '' : '', required: true, placeholder: 'e.g. Cisco7606' },
+    { name: 'ip', label: 'Exporter IP address', value: d ? d.ip || '' : '', placeholder: 'e.g. 172.16.1.233', autocomplete: 'off' },
+    { name: 'flow_dir', label: 'Capture directory', value: d ? d.flow_dir || '' : '', placeholder: '/data/nfsen-ng/live/Cisco7606' },
+    { name: 'udp_port', label: 'UDP port', type: 'number', value: d && d.udp_port != null ? d.udp_port : 9996 },
+    { name: 'description', label: 'Description', value: d ? d.description || '' : '' },
+    { name: 'enabled', label: 'Enabled', type: 'checkbox', value: d ? (d.enabled != null ? !!d.enabled : !!Number(d.active)) : true },
+  ];
+  const payloadFor = (v) => ({ name: v.name, ip: v.ip, flow_dir: v.flow_dir,
+    udp_port: Number(v.udp_port) || 9996, description: v.description, enabled: v.enabled });
+  const search = $('#device-search');
+  if (search) search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    const rows = devices.filter((d) => !q ||
+      [d.name, d.ip, d.description, d.flow_dir].join(' ').toLowerCase().includes(q));
+    $('#device-rows').innerHTML = rows.map(rowHtml).join('');
+    $('#device-empty').hidden = rows.length > 0;
+    wireDeviceActions();
+  });
+  function wireDeviceActions() {
+    $$('[data-edit-device]', main).forEach((btn) => btn.addEventListener('click', async () => {
+      const d = devices.find((x) => String(x.id) === btn.dataset.editDevice);
+      if (!d) return;
+      const values = await openModal({ title: 'Edit device', fields: fieldsFor(d), submitLabel: 'Save device' });
+      if (!values) return;
+      try {
+        await api('PUT', '/api/devices/' + encodeURIComponent(d.id), payloadFor(values));
+        toast('Device saved.', 'ok');
+        renderRoute();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+    $$('[data-delete-device]', main).forEach((btn) => btn.addEventListener('click', async () => {
+      const d = devices.find((x) => String(x.id) === btn.dataset.deleteDevice);
+      if (!d) return;
+      if (!(await confirmModal('Delete device',
+        'Delete “' + (d.name || d.id) + '”? Collected traffic history is kept; only this device record is removed.', 'Delete'))) return;
+      try {
+        await api('DELETE', '/api/devices/' + encodeURIComponent(d.id));
+        toast('Device deleted.', 'ok');
+        renderRoute();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+  }
+  wireDeviceActions();
+  const addBtn = $('#new-device');
+  if (addBtn) addBtn.addEventListener('click', async () => {
+    const values = await openModal({ title: 'Add device', fields: fieldsFor(null), submitLabel: 'Add device' });
+    if (!values) return;
+    try {
+      await api('POST', '/api/devices', payloadFor(values));
+      toast('Device added.', 'ok');
+      renderRoute();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
+/* ============================== API docs ============================== */
+async function viewDocs(main, seq) {
+  setPage('API Docs', 'Programmatic access to traffic data');
+  const base = location.origin;
+  const ep = (method, path, auth, desc) =>
+    '<tr><td><span class="badge badge-blue">' + method + '</span></td>' +
+    '<td class="mono cell-path">' + esc(path) + '</td><td>' + esc(auth) + '</td><td class="cell-wrap">' + esc(desc) + '</td></tr>';
+  main.innerHTML =
+    '<section class="card card-pad docs-card"><h3>Authentication</h3>' +
+    '<p>Send an API key created under <a href="#/keys">API Keys</a> as a bearer token. ' +
+    'A key secret is shown only once, at creation. Expired or revoked keys are rejected. ' +
+    'Each successful key request updates that key’s <strong>Last used</strong> time.</p>' +
+    '<pre class="code-block">Authorization: Bearer &lt;your-api-key&gt;</pre>' +
+    '<h3>Traffic direction</h3>' +
+    '<p>Interface views follow the interface itself, like Observium: <strong>In</strong> is traffic entering ' +
+    'the interface (flow input interface), <strong>Out</strong> is traffic leaving it (flow output interface). ' +
+    'A device total is one-way throughput — In and Out are the same flows and are never added together. ' +
+    'In the customer API below, <strong>download</strong> is traffic sent to the customer interface and ' +
+    '<strong>upload</strong> is traffic received from it. Byte counts are exact, never rounded.</p></section>' +
+    '<section class="card card-pad docs-card"><h3>Endpoints</h3>' +
+    '<div class="table-wrap"><table class="data"><thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Description</th></tr></thead><tbody>' +
+    ep('GET', '/api/v1/interfaces', 'API key', 'Interfaces with name, description, status, current In/Out speed and totals.') +
+    ep('GET', '/api/v1/traffic/batch?from=YYYY-MM-DD&to=YYYY-MM-DD', 'API key', 'Per-interface upload/download/total bytes and flows for a date range (customer view).') +
+    ep('GET', '/api/interfaces', 'Session', 'Same interface list for the signed-in panel.') +
+    ep('GET', '/api/series?interface=<name-or-ifindex>&from=<ts>&to=<ts>&step=180', 'Session', 'Time-series points (exact bytes per bucket, In/Out bps).') +
+    ep('GET', '/api/usage?granularity=hour|day|month|year&from=YYYY-MM-DD&to=YYYY-MM-DD', 'Session', 'Usage breakdown rows per period and interface.') +
+    ep('GET', '/api/daily?from=YYYY-MM-DD&to=YYYY-MM-DD', 'Session', 'Daily usage rows per interface.') +
+    ep('GET', '/api/devices', 'Session', 'Configured flow exporters with IP address, capture directory, UDP port and status.') +
+    ep('GET', '/api/health', '—', 'Collector health: gap state, last flow, disk usage.') +
+    '</tbody></table></div></section>' +
+    '<section class="card card-pad docs-card"><h3>Examples</h3>' +
+    '<pre class="code-block">curl -H "Authorization: Bearer &lt;your-api-key&gt;" \\\n  ' + esc(base) + '/api/v1/interfaces</pre>' +
+    '<pre class="code-block">curl -H "Authorization: Bearer &lt;your-api-key&gt;" \\\n  "' + esc(base) + '/api/v1/traffic/batch?from=2026-12-01&amp;to=2026-12-27"</pre>' +
+    '<p class="muted">Responses are JSON. Errors return an <span class="mono">error</span> message with an HTTP status code ' +
+    '(401 unauthorized, 403 admin only, 404 not found).</p></section>';
+  if (seq !== state.renderSeq) return;
+}
+
 /* ============================== users ============================== */
 async function viewUsers(main, seq) {
   setPage('Users', 'Panel accounts and roles');
@@ -2182,16 +2361,18 @@ async function viewUsers(main, seq) {
     '<div class="toolbar"><span class="muted">' + users.length + ' user' + (users.length === 1 ? '' : 's') + '</span>' +
     '<span class="spacer"></span><button class="btn btn-primary" id="new-user" type="button">+ New user</button></div>' +
     (users.length
-      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Username</th><th>Role</th><th>Status</th>' +
+      ? '<div class="table-wrap"><table class="data users-table"><thead><tr><th>Username</th><th>Role</th><th>Status</th>' +
         '<th>Created</th><th>Last sign-in</th><th></th></tr></thead><tbody>' +
         users.map((u) => {
-          const enabled = u.enabled !== false && u.disabled !== true;
+          const enabled = u.enabled != null ? !!u.enabled : (u.active == null || !!Number(u.active)) && u.disabled !== true;
+          const lastLogin = u.last_login_at != null ? u.last_login_at : u.last_login;
           return '<tr><td><span class="cell-main">' + esc(u.username || u.name || '—') + '</span>' +
-            (state.user && String(u.username) === String(state.user.username) ? '<span class="cell-sub">You</span>' : '') + '</td>' +
+            (state.user && String(u.username) === String(state.user.username) ? '<span class="cell-sub">You</span>' : '') +
+            '<span class="cell-sub row-meta">Last sign-in: ' + esc(lastLogin ? fmtDateTimeFull(lastLogin) : 'Never') + '</span></td>' +
             '<td><span class="badge ' + (u.role === 'admin' ? 'badge-blue' : '') + '">' + esc(u.role || 'viewer') + '</span></td>' +
             '<td><span class="badge ' + (enabled ? 'badge-ok' : 'badge-err') + '">' + (enabled ? 'Enabled' : 'Disabled') + '</span></td>' +
             '<td>' + esc(u.created_at ? fmtDateTimeFull(u.created_at) : '—') + '</td>' +
-            '<td>' + esc(u.last_login ? fmtDateTimeFull(u.last_login) : 'Never') + '</td>' +
+            '<td>' + esc(lastLogin ? fmtDateTimeFull(lastLogin) : 'Never') + '</td>' +
             '<td><div class="row-actions">' +
             '<button class="icon-btn" data-edit-user="' + esc(u.id) + '" type="button" title="Edit user" aria-label="Edit user">' +
             '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg></button>' +
@@ -2232,7 +2413,7 @@ async function viewUsers(main, seq) {
         { name: 'username', label: 'Username', value: u.username || '', required: true, autocomplete: 'off' },
         { name: 'password', label: 'New password', type: 'password', autocomplete: 'new-password', hint: 'Leave blank to keep the current password.' },
         { name: 'role', label: 'Role', type: 'select', value: u.role || 'viewer', options: roleOptions },
-        { name: 'enabled', label: 'Enabled', type: 'checkbox', value: u.enabled !== false },
+        { name: 'enabled', label: 'Enabled', type: 'checkbox', value: u.enabled != null ? !!u.enabled : (u.active == null || !!Number(u.active)) },
       ],
       submitLabel: 'Save user',
     });
@@ -2276,12 +2457,15 @@ async function viewKeys(main, seq) {
     ' · A key secret is shown only once, at creation.</span>' +
     '<span class="spacer"></span><button class="btn btn-primary" id="new-key" type="button">+ New API key</button></div>' +
     (keys.length
-      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Name</th><th>Key</th><th>Role</th><th>Status</th>' +
+      ? '<div class="table-wrap"><table class="data keys-table"><thead><tr><th>Name</th><th>Key</th><th>Role</th><th>Status</th>' +
         '<th>Created</th><th>Last used</th><th>Expires</th><th></th></tr></thead><tbody>' +
         keys.map((k) => {
           const enabled = k.enabled !== false && k.revoked !== true;
           const expired = k.expires_at && parseTs(k.expires_at) < Date.now();
-          return '<tr><td><span class="cell-main">' + esc(k.name || 'Unnamed key') + '</span></td>' +
+          return '<tr><td><span class="cell-main">' + esc(k.name || 'Unnamed key') + '</span>' +
+            '<span class="cell-sub row-meta">' + (expired ? 'Expired' : enabled ? 'Active' : 'Revoked') +
+            ' · Last used: ' + esc(k.last_used_at ? fmtDateTimeFull(k.last_used_at) : 'Never') +
+            ' · Expires: ' + esc(k.expires_at ? fmtDateTimeFull(k.expires_at) : 'Never') + '</span></td>' +
             '<td class="mono">' + esc(k.prefix || '••••••••') + '…</td>' +
             '<td><span class="badge ' + (k.role === 'admin' ? 'badge-blue' : '') + '">' + esc(k.role || 'viewer') + '</span></td>' +
             '<td><span class="badge ' + (expired ? 'badge-warn' : enabled ? 'badge-ok' : 'badge-err') + '">' +
@@ -2362,7 +2546,7 @@ async function viewKeys(main, seq) {
         { name: 'name', label: 'Name', value: k.name || '', required: true },
         { name: 'enabled', label: 'Enabled', type: 'checkbox', value: k.enabled !== false },
         { name: 'expires_at', label: 'Expires on (optional)', type: 'date',
-          value: k.expires_at ? String(k.expires_at).slice(0, 10) : '' },
+          value: k.expires_at && !Number.isNaN(parseTs(k.expires_at)) ? new Date(parseTs(k.expires_at)).toISOString().slice(0, 10) : '' },
       ],
       submitLabel: 'Save key',
     });
@@ -3419,6 +3603,10 @@ async function viewProfile(main, seq) {
           '<div><span>Username</span><strong>' + esc(name) + '</strong></div>' +
           '<div><span>Role</span><strong>' + esc(role) + '</strong></div>' +
           '<div><span>Session</span><strong>Signed in</strong></div>' +
+          '<div><span>Last sign-in</span><strong>' +
+            esc((me.last_login_at != null ? me.last_login_at : me.last_login)
+              ? fmtDateTimeFull(me.last_login_at != null ? me.last_login_at : me.last_login) : 'Never') +
+          '</strong></div>' +
         '</div>' +
       '</section>' +
       '<section class="card profile-card">' +
@@ -3460,7 +3648,7 @@ function parseRoute() {
   const parts = hash.split('/').filter(Boolean);
   if (!parts.length) return { route: 'dashboards', param: null };
   if (parts[0] === 'dashboard' && parts[1]) return { route: 'dashboard', param: decodeURIComponent(parts[1]) };
-  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'users', 'keys', 'profile', 'settings', 'health'];
+  const known = ['dashboards', 'explore', 'interfaces', 'daily', 'top', 'flows', 'conversations', 'alerts', 'devices', 'users', 'keys', 'docs', 'profile', 'settings', 'health'];
   return { route: known.includes(parts[0]) ? parts[0] : 'dashboards', param: null };
 }
 async function renderRoute(keepData) {
@@ -3480,6 +3668,8 @@ async function renderRoute(keepData) {
     else if (route === 'explore') await viewExplore(main, seq);
     else if (route === 'interfaces') await viewInterfaces(main, seq);
     else if (route === 'daily') await viewDaily(main, seq);
+    else if (route === 'devices') await viewDevices(main, seq);
+    else if (route === 'docs') await viewDocs(main, seq);
     else if (route === 'users') await viewUsers(main, seq);
     else if (route === 'keys') await viewKeys(main, seq);
     else if (route === 'top') await viewTop(main, seq);

@@ -472,6 +472,8 @@ ENV_TMP="$(mktemp /etc/.netflow-panel.env.XXXXXX)" || die "Failed to create temp
     printf 'MYSQL_USER="%s"\n' "$DB_USER"
     printf 'MYSQL_PASSWORD="%s"\n' "$DB_PASSWORD"
     printf 'NFLOW_DIR="%s"\n' "$NFLOW_DIR"
+    printf 'EXPORTER_IP="%s"\n' "$(env_value EXPORTER_IP 172.16.1.233)"
+    printf 'ROUTER_NAME="%s"\n' "$(env_value ROUTER_NAME Cisco7606)"
     # Import nfsen-traffic-api connection (root reads its env here;
     # the panel service user cannot read that 600 root file live).
     NFSEN_ENV="/etc/nfsen-traffic-api.env"
@@ -492,7 +494,7 @@ ENV_TMP="$(mktemp /etc/.netflow-panel.env.XXXXXX)" || die "Failed to create temp
     for key in "${!EXISTING[@]}"; do
         case "$key" in
             NETFLOW_PORT|NETFLOW_DOMAIN|NETFLOW_ADMIN_USER|NETFLOW_ADMIN_PASSWORD|\
-            MYSQL_HOST|MYSQL_DB|MYSQL_USER|MYSQL_PASSWORD|NFLOW_DIR|NFDUMP_BIN|NFSEN_API_TOKEN|META_MYSQL_USER|META_MYSQL_PASSWORD|META_MYSQL_HOST|\
+            MYSQL_HOST|MYSQL_DB|MYSQL_USER|MYSQL_PASSWORD|NFLOW_DIR|EXPORTER_IP|ROUTER_NAME|NFDUMP_BIN|NFSEN_API_TOKEN|META_MYSQL_USER|META_MYSQL_PASSWORD|META_MYSQL_HOST|\
             NETFLOW_DISK_WARN_PERCENT|NETFLOW_DISK_CRITICAL_PERCENT|\
             NETFLOW_NFCAPD_STALE_MINUTES) ;;
             *) printf '%s="%s"\n' "$key" "${EXISTING[$key]}" ;;

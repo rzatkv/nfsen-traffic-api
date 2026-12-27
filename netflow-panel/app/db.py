@@ -12,14 +12,16 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS users(
  id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(64) UNIQUE NOT NULL,
  password_hash VARCHAR(255) NOT NULL, role VARCHAR(16) NOT NULL DEFAULT 'viewer',
- active TINYINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL)""",
+ active TINYINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL,
+ last_login_at BIGINT NULL)""",
 """CREATE TABLE IF NOT EXISTS sessions(
  token_hash CHAR(64) PRIMARY KEY, user_id INT NOT NULL, expires_at BIGINT NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS api_keys(
  id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(128) NOT NULL,
  key_hash CHAR(64) UNIQUE NOT NULL, prefix VARCHAR(16) NOT NULL,
  scopes VARCHAR(255) NOT NULL DEFAULT 'read', active TINYINT NOT NULL DEFAULT 1,
- created_at BIGINT NOT NULL, last_used_at BIGINT NULL)""",
+ created_at BIGINT NOT NULL, last_used_at BIGINT NULL,
+ expires_at BIGINT NULL)""",
 """CREATE TABLE IF NOT EXISTS dashboards(
  id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, name VARCHAR(128) NOT NULL,
  panels TEXT NOT NULL, updated_at BIGINT NOT NULL,
@@ -55,7 +57,7 @@ SCHEMA = [
  ip VARCHAR(64) NOT NULL DEFAULT '', flow_dir VARCHAR(512) NOT NULL DEFAULT '',
  udp_port INT NOT NULL DEFAULT 9996, description VARCHAR(512) NOT NULL DEFAULT '',
  active TINYINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL,
- updated_at BIGINT NOT NULL)""",
+ updated_at BIGINT NOT NULL, manual TINYINT NOT NULL DEFAULT 0)""",
 """CREATE TABLE IF NOT EXISTS alerts(
  id INT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(32) NOT NULL, message VARCHAR(512) NOT NULL,
  started_at BIGINT NOT NULL, resolved_at BIGINT NULL)""",
@@ -148,18 +150,40 @@ class DB:
                             + " NOT NULL DEFAULT 0")
         self._ensure_column("dashboards", "device",
                             "VARCHAR(128) NOT NULL DEFAULT ''")
+        # Additive migrations (2026-12-27 defect round): last sign-in,
+        # API-key expiry, and a manual-edit flag on devices so the
+        # seeded-IP backfill below never overwrites an operator edit.
+        self._ensure_column("users", "last_login_at", "BIGINT NULL")
+        self._ensure_column("api_keys", "expires_at", "BIGINT NULL")
+        self._ensure_column("devices", "manual",
+                            ("INTEGER" if self.sqlite else "TINYINT")
+                            + " NOT NULL DEFAULT 0")
         # Seed the installed exporter as the first device so the panel
         # is configurable graphically right after install.
+        # Exporter IP: explicit config wins; the installed Cisco 7606
+        # exporter is known (172.16.1.233 -> collector :9996), so a
+        # seeded device for it must never display a blank IP.
+        router_name = os.environ.get("ROUTER_NAME", "Cisco7606")
+        flow_dir = os.environ.get("NFLOW_DIR", "/data/nfsen-ng/live/Cisco7606")
+        exporter_ip = (os.environ.get("EXPORTER_IP")
+                       or os.environ.get("ROUTER_IP") or "")
+        if not exporter_ip and ("7606" in router_name or "7606" in flow_dir):
+            exporter_ip = "172.16.1.233"
         try:
             if not self.one("SELECT id FROM devices LIMIT 1"):
-                self.q("""INSERT INTO devices(name,ip,flow_dir,udp_port,description,active,created_at,updated_at)
-                           VALUES (?,?,?,?,?,1,?,?)""",
-                       (os.environ.get("ROUTER_NAME", "Cisco7606"),
-                        os.environ.get("EXPORTER_IP", ""),
-                        os.environ.get("NFLOW_DIR", "/data/nfsen-ng/live/Cisco7606"),
+                self.q("""INSERT INTO devices(name,ip,flow_dir,udp_port,description,active,created_at,updated_at,manual)
+                           VALUES (?,?,?,?,?,1,?,?,0)""",
+                       (router_name, exporter_ip, flow_dir,
                         int(os.environ.get("NFLOW_UDP_PORT", "9996")),
                         "Flow exporter configured at install", now(), now()))
-                if self.sqlite: self.conn.commit()
+            elif exporter_ip:
+                # Backfill only a seeded (never manually edited) device
+                # whose IP is still empty; a manual IP always wins.
+                self.q("""UPDATE devices SET ip=?, updated_at=?
+                           WHERE (ip='' OR ip IS NULL) AND manual=0
+                             AND (name=? OR flow_dir LIKE '%7606%')""",
+                       (exporter_ip, now(), router_name))
+            if self.sqlite: self.conn.commit()
         except Exception:
             pass
         # Sensible default alert rules, seeded once when none exist.
