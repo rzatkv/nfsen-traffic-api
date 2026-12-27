@@ -94,6 +94,15 @@ EOF
 # the panel picks the change up without a manual restart.
 mkdir -p /var/lib/nfsen-traffic-api
 touch /var/lib/nfsen-traffic-api/reload-interfaces
+# Last successful token auth (epoch seconds), written fail-open by the
+# API so the NetFlow Panel can show a truthful Last used for this token
+# (FlowDS authenticates here, not against the panel). World-readable so
+# the panel user (netflow) can read it; contains no secret. Existing
+# value is preserved on reinstall/update.
+chmod 755 /var/lib/nfsen-traffic-api
+[ -f /var/lib/nfsen-traffic-api/token-last-used ] || \
+  install -m 644 /dev/null /var/lib/nfsen-traffic-api/token-last-used
+chmod 644 /var/lib/nfsen-traffic-api/token-last-used
 cat > /etc/systemd/system/nfsen-interfaces-sync.service <<'EOF'
 [Unit]
 Description=Sync nfsen-ng interfaces after API change

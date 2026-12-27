@@ -345,5 +345,61 @@ class Health(unittest.TestCase):
         self.assertTrue(result["ok"])
 
 
+class TokenLastUsed(unittest.TestCase):
+    """Last successful token auth is stamped fail-open for the panel's
+    Last used display; auth verdicts and responses never change."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "token-last-used")
+        self.saved = (app.API_TOKEN, app.TOKEN_LAST_USED_FILE,
+                      app._token_last_used_attempt)
+        app.API_TOKEN = "test-token"
+        app.TOKEN_LAST_USED_FILE = self.path
+        app._token_last_used_attempt = 0.0
+
+    def tearDown(self):
+        (app.API_TOKEN, app.TOKEN_LAST_USED_FILE,
+         app._token_last_used_attempt) = self.saved
+
+    def handler(self, headers):
+        h = app.Handler.__new__(app.Handler)
+        h.headers = headers
+        return h
+
+    def test_successful_auth_writes_timestamp(self):
+        h = self.handler({"Authorization": "Bearer test-token"})
+        self.assertTrue(h.authorized())
+        ts = int(open(self.path).read().strip())
+        self.assertGreater(ts, 0)
+
+    def test_failed_auth_writes_nothing(self):
+        h = self.handler({"Authorization": "Bearer wrong"})
+        self.assertFalse(h.authorized())
+        self.assertFalse(os.path.exists(self.path))
+        h = self.handler({})
+        self.assertFalse(h.authorized())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_write_failure_is_fail_open(self):
+        blocker = os.path.join(self.dir, "blocker")
+        open(blocker, "w").close()  # a file where a directory is needed
+        app.TOKEN_LAST_USED_FILE = os.path.join(blocker, "token-last-used")
+        h = self.handler({"X-API-Token": "test-token"})
+        self.assertTrue(h.authorized())  # auth unaffected by write error
+
+    def test_throttle(self):
+        app.record_token_last_used(now=1000000)
+        self.assertEqual(open(self.path).read().strip(), "1000000")
+        app.record_token_last_used(now=1000005)  # inside throttle window
+        self.assertEqual(open(self.path).read().strip(), "1000000")
+        app.record_token_last_used(now=1000020)  # past the window
+        self.assertEqual(open(self.path).read().strip(), "1000020")
+
+    def test_health_never_exposes_last_used(self):
+        app.record_token_last_used(now=1000000)
+        self.assertNotIn("last_used", str(app.health_status()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -143,5 +143,66 @@ class NavRoutesCovered(unittest.TestCase):
             self.assertIn(f"'{route}'", appjs.split("const known =")[1].split("]")[0],
                           f"{route} missing from known routes")
 
+class PreviousKeyLastUsed(unittest.TestCase):
+    """The imported nfsen-traffic-api key shows the Last used recorded by
+    that service (FlowDS authenticates there, untouched); absent state
+    file keeps Never; other keys unchanged."""
+
+    def setUp(self):
+        global DBPATH
+        DBPATH = tempfile.mktemp(suffix=".db")
+        _dbmod.DB_URL = "sqlite:" + DBPATH
+        self.db = DB(); self.db.init()
+        server.db = self.db
+        self.state = tempfile.mktemp()
+        os.environ["NFSEN_API_TOKEN"] = "flowds-token"
+        os.environ["NFSEN_API_LAST_USED_FILE"] = self.state
+        server.import_previous_key()
+        self.db.q("INSERT INTO api_keys(name,key_hash,prefix,scopes,created_at) "
+                  "VALUES('other','x','nf_x','read',1)")
+        self.db.conn.commit()
+
+    def tearDown(self):
+        os.environ.pop("NFSEN_API_TOKEN", None)
+        os.environ.pop("NFSEN_API_LAST_USED_FILE", None)
+        if os.path.exists(self.state):
+            os.unlink(self.state)
+
+    def keys(self):
+        h = server.H.__new__(server.H)
+        out = {}
+        h.send_json = lambda obj, code=200: out.update(obj)
+        h.crud_keys("GET", "/api/keys")
+        return {k["name"]: k for k in out["keys"]}
+
+    def test_absent_state_file_is_never(self):
+        rows = self.keys()
+        self.assertIsNone(rows["nfsen-traffic-api (previous)"]["last_used_at"])
+
+    def test_traffic_api_timestamp_shown_for_previous_key_only(self):
+        with open(self.state, "w") as fh:
+            fh.write("1798356000\n")
+        rows = self.keys()
+        self.assertEqual(rows["nfsen-traffic-api (previous)"]["last_used_at"],
+                         1798356000)
+        self.assertIsNone(rows["other"]["last_used_at"])
+        self.assertNotIn("key_hash", rows["other"])
+
+    def test_panel_use_newer_than_api_wins(self):
+        with open(self.state, "w") as fh:
+            fh.write("1000\n")
+        self.db.q("UPDATE api_keys SET last_used_at=2000 "
+                  "WHERE name='nfsen-traffic-api (previous)'")
+        self.db.conn.commit()
+        rows = self.keys()
+        self.assertEqual(rows["nfsen-traffic-api (previous)"]["last_used_at"], 2000)
+
+    def test_garbage_state_file_is_never(self):
+        with open(self.state, "w") as fh:
+            fh.write("not-a-number")
+        rows = self.keys()
+        self.assertIsNone(rows["nfsen-traffic-api (previous)"]["last_used_at"])
+
+
 if __name__ == "__main__":
     unittest.main()

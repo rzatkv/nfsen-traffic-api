@@ -34,6 +34,12 @@ Configuration (environment variables):
                    INSERT, UPDATE, DELETE also needed for interface create/edit)
   MYSQL_DB         default netflow_meta
   NFCAPD_PID       default /data/nfsen-ng/nfcapd.pid (for /health)
+  TOKEN_LAST_USED_FILE
+                   default /var/lib/nfsen-traffic-api/token-last-used;
+                   epoch seconds of the last successful token auth,
+                   written fail-open and throttled so the NetFlow
+                   Panel can show a truthful Last used for this token.
+                   Never exposed on /health.
 
 GET /health (no token) reports collector health on top of the legacy
 {"ok": ...} field: disk usage of the NFLOW_DIR filesystem, age of the
@@ -83,6 +89,42 @@ CACHE_DB = os.environ.get(
 RELOAD_TRIGGER = os.environ.get(
     "RELOAD_TRIGGER", "/var/lib/nfsen-traffic-api/reload-interfaces")
 NFCAPD_PID = os.environ.get("NFCAPD_PID", "/data/nfsen-ng/nfcapd.pid")
+# Last successful token authentication (epoch seconds), recorded so the
+# NetFlow Panel can show a truthful "Last used" for this token: FlowDS
+# authenticates against THIS service, not the panel, so the panel alone
+# can never observe the use. Writing is fail-open and throttled (see
+# record_token_last_used); the value is never exposed on /health.
+TOKEN_LAST_USED_FILE = os.environ.get(
+    "TOKEN_LAST_USED_FILE", "/var/lib/nfsen-traffic-api/token-last-used")
+TOKEN_LAST_USED_THROTTLE_SECONDS = 15
+_token_last_used_lock = threading.Lock()
+_token_last_used_attempt = 0.0
+
+
+def record_token_last_used(now=None):
+    """Stamp the last successful token auth. Fail-open absolutely: any
+    error is swallowed and the request proceeds exactly as before.
+    Writes at most once per throttle window; atomic tmp+rename; the
+    file is world-readable (0644) so the panel (user netflow) can read
+    it. Contains only an epoch timestamp, never the token."""
+    global _token_last_used_attempt
+    try:
+        ts = time.time() if now is None else float(now)
+        with _token_last_used_lock:
+            if ts - _token_last_used_attempt < TOKEN_LAST_USED_THROTTLE_SECONDS:
+                return
+            _token_last_used_attempt = ts
+        path = TOKEN_LAST_USED_FILE
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        with open(tmp, "w") as fh:
+            fh.write("%d\n" % int(ts))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 # A finished nfcapd bucket appears every 5 minutes; 10 minutes without
 # one means collection has a gap (disk full, nfcapd stuck/dead, ...).
 GAP_THRESHOLD_SECONDS = 600
@@ -905,7 +947,12 @@ class Handler(BaseHTTPRequestHandler):
             token = header[7:].strip()
         if not token:
             token = self.headers.get("X-API-Token", "").strip()
-        return bool(token) and hmac.compare_digest(token, API_TOKEN)
+        ok = bool(token) and hmac.compare_digest(token, API_TOKEN)
+        if ok:
+            # Fail-open stamp for the panel's Last used display; never
+            # changes the auth verdict or any response.
+            record_token_last_used()
+        return ok
 
     def handle_batch(self, params):
         if not self.authorized():

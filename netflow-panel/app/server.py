@@ -142,6 +142,26 @@ def import_previous_key():
              ("nfsen-traffic-api (previous)",sha256(token),token[:10],"read",now()))
         if db.sqlite: db.conn.commit()
 
+def traffic_api_token_last_used():
+    """Epoch of the last successful auth against nfsen-traffic-api, as
+    recorded fail-open by that service (FlowDS authenticates there, not
+    against this panel; FlowDS itself is never changed). None when the
+    state file is missing, empty or unreadable — display then behaves
+    as before (Never)."""
+    path=os.environ.get("NFSEN_API_LAST_USED_FILE",
+                        "/var/lib/nfsen-traffic-api/token-last-used")
+    try:
+        with open(path) as fh:
+            ts=int(fh.read().strip())
+    except Exception:
+        return None
+    return ts if ts>0 else None
+
+def previous_key_hash():
+    env=_env_file(os.environ.get("NFSEN_API_ENV","/etc/nfsen-traffic-api.env"))
+    token=os.environ.get("NFSEN_API_TOKEN") or env.get("API_TOKEN","")
+    return sha256(token) if token else None
+
 
 def parse_expiry(v):
     """API-key expiry from the UI: epoch seconds, ISO string, or None."""
@@ -653,9 +673,19 @@ class H(BaseHTTPRequestHandler):
         parts = path.split("/")
         if method == "GET":
             import_previous_key()
-            rows=db.all("SELECT id,name,prefix,scopes,active,created_at,last_used_at,expires_at "
+            rows=db.all("SELECT id,name,prefix,scopes,active,created_at,last_used_at,expires_at,key_hash "
                         "FROM api_keys ORDER BY id")
+            # The imported previous key is the nfsen-traffic-api token:
+            # FlowDS uses it against that service, so its real Last used
+            # is the timestamp that service records on successful auth.
+            # Display the later of panel-side and traffic-API use; other
+            # keys are unchanged. FlowDS needs no change of any kind.
+            prev_hash=previous_key_hash()
+            api_last_used=traffic_api_token_last_used() if prev_hash else None
             for r in rows:
+                if api_last_used and prev_hash and r.get("key_hash")==prev_hash:
+                    r["last_used_at"]=max(int(r["last_used_at"] or 0), api_last_used)
+                r.pop("key_hash", None)
                 r["enabled"]=bool(r["active"]); r["role"]="admin" if "admin" in (r["scopes"] or "") else "viewer"
             return self.send_json({"keys": rows})
         b = self.body()
